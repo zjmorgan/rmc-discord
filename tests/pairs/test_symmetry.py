@@ -94,3 +94,17 @@ def test_cylinder_extends_pairs_along_unique_axis(tetragonal):
     # a cylinder along a direction the 4-fold axis does not preserve
     with pytest.raises(ValueError):
         pair_orbits(tetragonal, sites, 3.0, cylinder=((1, 0, 0), 0.5, 20.0))
+
+
+def test_per_axis_range_is_an_ellipsoid_closed_under_symmetry(tetragonal):
+    sites = tetragonal.sites().select(["A1", "A2"])
+    assert len(pair_orbits(tetragonal, sites, (6.0, 6.0, 6.0))) == len(pair_orbits(tetragonal, sites, 6.0))
+    long = pair_orbits(tetragonal, sites, (4.0, 4.0, 15.0))
+    r = long.d @ tetragonal.A.T
+    rho = np.sqrt((r[:, 0] / 4.0) ** 2 + (r[:, 1] / 4.0) ** 2 + (r[:, 2] / 15.0) ** 2)
+    assert rho.max() <= 1 + 1e-6 and np.abs(r[:, 2]).max() > 12
+    assert np.hypot(r[:, 0], r[:, 1]).max() <= 4 + 1e-6
+    # unequal reaches along a and b (4-fold related) are widened to their union
+    mixed = pair_orbits(tetragonal, sites, (3.0, 6.0, 3.0))
+    r = mixed.d @ tetragonal.A.T
+    assert np.abs(r[:, 0]).max() > 4.5 and np.abs(r[:, 1]).max() > 4.5  # pairs at a = 5 A along both

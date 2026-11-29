@@ -2,6 +2,23 @@
 
 import numpy as np
 
+from rmc_discord.pairs.workflow import range_label
+
+
+def cluster_summary(model):
+    """Rigid units and split-site groups of the active sites, e.g. ``"3 rigid units (4 atoms)"``."""
+    clusters = [c for c in getattr(model, "clusters", []) if len(c) > 1]
+    if not clusters:
+        return "none (sites independent)"
+    parts = []
+    for kind, name in (("co-occupied", "rigid unit"), ("exclusive", "split-site group")):
+        sizes = sorted({len(c) for c in clusters if c.kind == kind})
+        n = sum(c.kind == kind for c in clusters)
+        if n:
+            atoms = "/".join(map(str, sizes))
+            parts.append(f"{n} {name}{'s' if n > 1 else ''} ({atoms} atoms)")
+    return ", ".join(parts)
+
 
 def site_name(site):
     """Label of a unit-cell site with its position, e.g. ``C2 (0.333, 0.667, 0.187)``."""
@@ -47,10 +64,11 @@ class BaseModel:
         group = self.crystal.space_group.getHMSymbol()
         model = self.session.model
         if model is None:
-            return group, "", "", "", "", ""
-        channels = ", ".join(b.name for b in model.blocks)
+            return group, "", "", "", "", "", ""
+        channels = ", ".join(b.name for b in model.blocks if b.report)
         orbits = sum(b.orbits.n_orbits for b in model.blocks if b.kind == "orbit") or model.blocks[0].orbits.n_orbits
-        return group, channels, f"{model.spec.r_max:g} Å", orbits, model.n_coefficients, model.n_free
+        return (group, channels, range_label(model.spec.r_max), orbits, model.n_coefficients, model.n_free,
+                cluster_summary(model))
 
     def orientation_matrix(self):
         """Reciprocal basis in Cartesian coordinates (columns a*, b*, c*)."""

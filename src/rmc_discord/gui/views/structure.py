@@ -113,6 +113,20 @@ class StructureView(BaseView):
         display_layout.addWidget(QLabel("Atom Scale:"))
         display_layout.addWidget(self.scale_spin)
         display_layout.addWidget(self.inactive_box)
+        self.bond_box = QCheckBox("Bonds", self)
+        self.bond_box.setToolTip("Draw bonds, including those across the cell boundary (the neighbors outside "
+                                 "the cell are added, as in VESTA)")
+        self.bond_spin = QDoubleSpinBox(self)
+        self.bond_spin.setRange(0.0, 6.0)
+        self.bond_spin.setSingleStep(0.1)
+        self.bond_spin.setDecimals(2)
+        self.bond_spin.setSpecialValueText("Auto")
+        self.bond_spin.setSuffix(" \u00c5")
+        self.bond_spin.setToolTip("Maximum bond length; Auto bonds pairs closer than 1.15 times the sum of "
+                                  "covalent radii")
+        display_layout.addWidget(self.bond_box)
+        display_layout.addWidget(QLabel("Max Bond:"))
+        display_layout.addWidget(self.bond_spin)
         display_layout.addStretch(1)
         layout.addLayout(display_layout)
 
@@ -128,7 +142,16 @@ class StructureView(BaseView):
         self.occupancy_box.setChecked(True)
         self.size_effect_box = QCheckBox("Size Effect", self)
         self.displacement_box = QCheckBox("Displacement", self)
-        rows.addLayout(row(self.occupancy_box, self.size_effect_box, self.displacement_box))
+        self.self_term_box = QCheckBox("Fixed TDS", self)
+        self.self_term_box.setToolTip(
+            "Add the single-site (Einstein) thermal diffuse scattering of the active atoms from the CIF ADPs\n"
+            "as a fixed term, c (1 - exp(-2W)). It also sets the absolute scale. Correlated motion moves much\n"
+            "of the thermal diffuse scattering toward the Bragg peaks, so with the Bragg regions masked the\n"
+            "fixed term overestimates it and drags the scale (and every correlation) with it: leave it off\n"
+            "unless the occupancy channel is off or the data are close to complete.")
+        self.self_term_box.setEnabled(False)
+        self.displacement_box.toggled.connect(self.self_term_box.setEnabled)
+        rows.addLayout(row(self.occupancy_box, self.size_effect_box, self.displacement_box, self.self_term_box))
         self.restrict_combo = QComboBox(self)
         self.restrict_combo.addItems(["Any direction", "Along axis [uvw]", "In plane (hkl)"])
         self.restrict_combo.setToolTip("Restrict size-effect and displacement directions (e.g. along a chain or "
@@ -170,11 +193,13 @@ class StructureView(BaseView):
         layout.addWidget(magnetic_box, stretch=1)
 
         range_box = QGroupBox("Pairs")
-        self.r_max_spin = QDoubleSpinBox(self)
-        self.r_max_spin.setRange(1.0, 200.0)
-        self.r_max_spin.setDecimals(2)
-        self.r_max_spin.setValue(10.0)
-        self.r_max_spin.setSuffix(" Å")
+        self.r_max_spin, self.r_b_spin, self.r_c_spin = (_range_spin(self) for _ in range(3))
+        self.per_axis_box = QCheckBox("Per axis", self)
+        self.per_axis_box.setToolTip("Separate pair reaches along a, b and c (an ellipsoid instead of a sphere),\n"
+                                 "e.g. long along a chain axis and short across it.")
+        self.axes_label = QLabel("a")
+        self.axes_labels = (QLabel("b"), QLabel("c"))
+        self.per_axis_box.toggled.connect(self._toggle_axes)
         self.cluster_spin = QDoubleSpinBox(self)
         self.cluster_spin.setRange(0.0, 10.0)
         self.cluster_spin.setDecimals(2)
@@ -183,8 +208,10 @@ class StructureView(BaseView):
         self.build_button = QPushButton("Build Model", self)
         set_icon(self.build_button, "diagram-project")
         box_layout = QVBoxLayout(range_box)
-        box_layout.addLayout(row(QLabel("Pair range:"), self.r_max_spin, QLabel("Cluster distance:"),
-                                  self.cluster_spin, stretch=True, end=self.build_button))
+        box_layout.addLayout(row(QLabel("Pair range:"), self.axes_label, self.r_max_spin, self.axes_labels[0],
+                                  self.r_b_spin, self.axes_labels[1], self.r_c_spin, self.per_axis_box,
+                                  QLabel("Cluster distance:"), self.cluster_spin, stretch=True, end=self.build_button))
+        self._toggle_axes(False)
         layout.addWidget(range_box)
 
         model_box = QGroupBox("Coefficients of the model")
@@ -312,6 +339,8 @@ class StructureView(BaseView):
         self.display_combo.currentIndexChanged.connect(f)
         self.scale_spin.valueChanged.connect(f)
         self.inactive_box.clicked.connect(f)
+        self.bond_box.clicked.connect(f)
+        self.bond_spin.valueChanged.connect(f)
         self.site_table.itemChanged.connect(f)
 
     def load_cif_file_dialog(self):
@@ -365,7 +394,8 @@ class StructureView(BaseView):
     def get_model_parameters(self):
         """Channels, magnetic model, pair range, cluster distance, (axis, plane), difference flag."""
         channels = dict(occupancy=self.occupancy_box.isChecked(), size_effect=self.size_effect_box.isChecked(),
-                        displacement=self.displacement_box.isChecked())
+                        displacement=self.displacement_box.isChecked(),
+                        self_term=self.displacement_box.isChecked() and self.self_term_box.isChecked())
         magnetic = {"None": None, "Isotropic": "isotropic", "Tensor": "tensor"}[self.magnetic_combo.currentText()]
         mode = self.restrict_combo.currentIndex()
         axis = plane = None
@@ -374,8 +404,21 @@ class StructureView(BaseView):
             if len(values) != 3 or not any(values):
                 raise ValueError("the displacement direction needs three components, not all zero")
             axis, plane = (values, None) if mode == 1 else (None, values)
-        return (channels, magnetic, self.r_max_spin.value(), self.cluster_spin.value(), (axis, plane),
+        return (channels, magnetic, self.get_range(), self.cluster_spin.value(), (axis, plane),
                 self.difference_box.isChecked())
+
+    def _toggle_axes(self, on):
+        for w in (self.axes_label, *self.axes_labels, self.r_b_spin, self.r_c_spin):
+            w.setVisible(on)
+        if on:
+            self.r_b_spin.setValue(self.r_max_spin.value())
+            self.r_c_spin.setValue(self.r_max_spin.value())
+
+    def get_range(self):
+        """Pair range (Å): one value, or ``(r_a, r_b, r_c)`` with "Per axis" checked."""
+        if not self.per_axis_box.isChecked():
+            return self.r_max_spin.value()
+        return self.r_max_spin.value(), self.r_b_spin.value(), self.r_c_spin.value()
 
     def set_model_rows(self, rows):
         self.model_table.setRowCount(len(rows))
@@ -387,24 +430,115 @@ class StructureView(BaseView):
     def get_display(self):
         return self.display_combo.currentText(), self.scale_spin.value(), self.inactive_box.isChecked()
 
+    def get_bonds(self):
+        """Whether bonds are drawn, and the maximum length (0 for auto)."""
+        return self.bond_box.isChecked(), self.bond_spin.value()
+
     def set_display(self, mode):
         self.display_combo.setCurrentText(mode)
 
     # ------------------------------------------------------------------
     # drawing
 
-    def draw_atoms(self, style, edges, scale=1.0, show_inactive=True):
+    def draw_atoms(self, style, edges, scale=1.0, show_inactive=True, bonds=None):
         self.clear_scene()
         r, rgb, radius, active = style["r"], style["rgb"], style["radius"] * scale, style["active"]
+        labels = np.asarray(style.get("labels", [""] * len(r)), dtype=object)
+        x = np.asarray(style.get("x", np.full((len(r), 3), np.nan)), float)
+        bonds = np.zeros((0, 2), int) if bonds is None else np.asarray(bonds, int).reshape(-1, 2)
         if not show_inactive:
-            r, rgb, radius = r[active], rgb[active], radius[active]
+            keep = np.flatnonzero(active)
+            new = np.full(len(r), -1)
+            new[keep] = np.arange(len(keep))
+            bonds = new[bonds]
+            bonds = bonds[np.all(bonds >= 0, axis=1)]
+            r, rgb, radius, labels, x = r[active], rgb[active], radius[active], labels[active], x[active]
         else:
             # Faded toward the background rather than translucent:
             # translucent point sprites render black.
             background = np.array(self.plotter.background_color.int_rgb, dtype=float)
             rgb = np.where(active[:, None], rgb, 0.3 * rgb + 0.7 * background).astype(np.uint8)
+        self._atoms = dict(r=np.asarray(r, float), labels=labels, x=x)
+        self._picked = []
+        self.pick_message = ""
+        self._enable_atom_picking()
         if len(r):
             add_spheres(self.plotter, r, radius, rgb=rgb)
+        if len(bonds):
+            self._draw_bonds(np.asarray(r, float), rgb, bonds, scale)
         lines = pv.line_segments_from_points(edges.reshape(-1, 3))
-        self.plotter.add_mesh(lines, color="black", line_width=1)
+        self.plotter.add_mesh(lines, color="black", line_width=1, pickable=False)
+        if len(r):
+            self.plotter.add_text("Right-click two atoms for their distance", position="lower_left", font_size=9,
+                                  color="gray", name="pick_text")
         self.reset_scene()
+
+    def _draw_bonds(self, r, rgb, bonds, scale=1.0):
+        """Half bonds from each atom to the bond midpoint, colored by that atom."""
+        a, b = r[bonds[:, 0]], r[bonds[:, 1]]
+        m = 0.5 * (a + b)
+        points = np.concatenate([a, m, b])
+        n = len(bonds)
+        i = np.arange(n)
+        cells = np.concatenate([np.stack([np.full(n, 2), i, n + i], 1), np.stack([np.full(n, 2), 2 * n + i, n + i], 1)])
+        mesh = pv.PolyData(points, lines=cells.ravel())
+        mesh.cell_data["rgb"] = np.concatenate([rgb[bonds[:, 0]], rgb[bonds[:, 1]]]).astype(np.uint8)
+        self.plotter.add_mesh(mesh, scalars="rgb", rgb=True, line_width=max(2.0, 5.0 * scale),
+                              render_lines_as_tubes=True, pickable=False, name="bonds")
+
+    # ------------------------------------------------------------------
+    # picking: pair and distance
+
+    def _enable_atom_picking(self):
+        if getattr(self, "_picking", False):
+            return
+        try:
+            self.plotter.enable_point_picking(callback=self.pick_atom, left_clicking=False, show_message=False,
+                                              show_point=False, tolerance=0.02)
+            self._picking = True
+        except Exception:  # noqa: BLE001  (no interactor, e.g. offscreen tests)
+            self._picking = False
+
+    def pick_atom(self, point):
+        """Select the atom nearest a picked point; two selections give their pair and distance."""
+        atoms = getattr(self, "_atoms", None)
+        if atoms is None or point is None or not len(atoms["r"]):
+            return None
+        k = int(np.argmin(np.linalg.norm(atoms["r"] - np.asarray(point, float), axis=1)))
+        if len(self._picked) == 2:
+            self._picked = []
+            self.plotter.remove_actor("pick_line")
+            self.plotter.remove_actor("pick_1")
+        self._picked.append(k)
+        n = len(self._picked) - 1
+        self.plotter.add_points(atoms["r"][k][None], color="yellow", point_size=14, render_points_as_spheres=True,
+                                name=f"pick_{n}", pickable=False)
+
+        def describe(i):
+            return f"{atoms['labels'][i]} ({', '.join(f'{v:.3f}' for v in atoms['x'][i])})"
+
+        if n == 0:
+            message = f"{describe(k)}: right-click a second atom"
+        else:
+            i, j = self._picked
+            d = float(np.linalg.norm(atoms["r"][j] - atoms["r"][i]))
+            dx = atoms["x"][j] - atoms["x"][i]
+            message = (f"{describe(i)} - {describe(j)}: {d:.3f} Å, "
+                       f"Δx = [{', '.join(f'{v:.3f}' for v in dx)}]")
+            self.plotter.add_mesh(pv.Line(atoms["r"][i], atoms["r"][j]), color="yellow", line_width=3,
+                                  name="pick_line", pickable=False)
+        self.pick_message = message
+        dark = np.mean(self.plotter.background_color.float_rgb) < 0.5
+        self.plotter.add_text(message, position="lower_left", font_size=10, color="white" if dark else "black",
+                              name="pick_text")
+        self.plotter.render()
+        return message
+
+
+def _range_spin(parent):
+    spin = QDoubleSpinBox(parent)
+    spin.setRange(1.0, 200.0)
+    spin.setDecimals(2)
+    spin.setValue(10.0)
+    spin.setSuffix(" Å")
+    return spin

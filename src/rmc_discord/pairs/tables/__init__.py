@@ -1,4 +1,5 @@
 import os
+from functools import lru_cache
 
 import numpy as np
 
@@ -19,6 +20,13 @@ def neutron_scattering_lengths():
         Absorbing isotopes have complex values.
 
     """
+
+    return dict(_neutron_table())
+
+
+@lru_cache(maxsize=1)
+def _neutron_table():
+    """The parsed table, read once."""
 
     filename = os.path.join(directory, "scattering_lengths.csv")
     table = np.loadtxt(filename, delimiter=",", dtype=str, skiprows=1)
@@ -41,7 +49,7 @@ def scattering_length(species):
 
     """
 
-    table = neutron_scattering_lengths()
+    table = _neutron_table()
     if species not in table or np.isnan(table[species]):
         raise KeyError(f"No scattering length for {species!r}")
     return table[species]

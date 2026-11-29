@@ -115,8 +115,15 @@ def pair_orbits(structure, sites, max_distance, cylinder=None, tol=1e-6):
         Supplies lattice and operators.
     sites : Sites
         Participating positions, closed under the operators.
-    max_distance : float
-        Pair distance cutoff in Angstrom (self pairs included).
+    max_distance : float or (3,) array_like
+        Pair distance cutoff in Angstrom (self pairs included). Three
+        values ``(r_a, r_b, r_c)`` give an ellipsoidal cutoff with those
+        reaches along the lattice vectors a, b and c,
+        :math:`|A\,\mathrm{diag}(1/r)\,\mathbf{x}| \le 1` for a pair
+        vector :math:`\mathbf{x}` in fractional coordinates; pairs any
+        symmetry image of which lies inside are kept, so the set is
+        always closed (unequal reaches along symmetry-equivalent axes
+        are widened to their union).
     cylinder : tuple, optional
         ``(axis, radius, half_length)`` adding pairs whose vector lies
         within ``radius`` (Angstrom) of the direction ``axis``
@@ -139,16 +146,20 @@ def pair_orbits(structure, sites, max_distance, cylinder=None, tol=1e-6):
 
     """
 
-    reach = (
-        max_distance
-        if cylinder is None
-        else max(max_distance, cylinder[1], cylinder[2])
-    )
+    radii = np.broadcast_to(np.asarray(max_distance, dtype=float), (3,))
+    reach = radii.max() if cylinder is None else max(radii.max(), cylinder[1], cylinder[2])
     n = np.ceil(reach * np.linalg.norm(structure.B, axis=0)) + 1
     ranges = [np.arange(-k, k + 1) for k in n.astype(int)]
     T = np.stack(np.meshgrid(*ranges, indexing="ij"), -1).reshape(-1, 3)
     dx = sites.x[None, :, None] - sites.x[:, None, None] + T
-    inside = structure.distance(dx) <= max_distance + tol
+    if np.all(radii == radii[0]):
+        inside = structure.distance(dx) <= radii[0] + tol
+    else:
+        M = structure.A / radii  # A diag(1/r)
+        rotations = np.unique(np.rint([W for W, _ in structure.operators]).astype(int), axis=0)
+        inside = np.zeros(dx.shape[:-1], dtype=bool)
+        for W in rotations:
+            inside |= np.linalg.norm(dx @ (M @ W).T, axis=-1) <= 1 + tol / radii.min()
     if cylinder is not None:
         axis, radius, half_length = cylinder
         u = structure.A @ np.asarray(axis, dtype=float)
@@ -393,7 +404,7 @@ def vector_orbits(orbits, structure, sites, exclude=(), axis=None, plane=None):
         compatible with the symmetry.
     plane : array_like, (3,), optional
         Restrict displacements to the plane with these Miller indices
-        (normal along :math:`B\mathbf{h}`, e.g. ``(0, 0, 1)`` for motion
+        (normal along :math:`B\\mathbf{h}`, e.g. ``(0, 0, 1)`` for motion
         within a layer).
 
     Returns
@@ -464,6 +475,36 @@ def vector_slots(vectors, n_pairs):
     return index, value
 
 
+def _tie_rows(pairs, m, n, tol=1e-12):
+    """
+    Sparse rows ``F(p) - F(ref)`` of the fields of pairs given as slot ``(index, value)`` lists.
+
+    Each field has ``m`` components (3 for vectors, 9 for flattened tensors)
+    and is the sum over the pair's coefficient slots of ``value * c[index]``;
+    rows that vanish are dropped. Returns a ``scipy.sparse.csr_matrix``
+    ``(r, n)``.
+    """
+
+    from scipy.sparse import coo_matrix
+
+    ri, ci, val = [], [], []
+    for r, ((ip, vp), (iq, vq)) in enumerate(pairs):
+        for index, value, sign in ((ip, vp, 1.0), (iq, vq, -1.0)):
+            for k, v in zip(index, value):
+                if k >= 0:
+                    ri.append(m * r + np.arange(m))
+                    ci.append(np.full(m, int(k)))
+                    val.append(sign * np.asarray(v, float).ravel())
+    if not ri:
+        return coo_matrix((0, n)).tocsr()
+    M = coo_matrix((np.concatenate(val), (np.concatenate(ri), np.concatenate(ci))),
+                   shape=(m * len(pairs), n)).tocsr()
+    M.sum_duplicates()
+    M.data[np.abs(M.data) <= tol] = 0.0
+    M.eliminate_zeros()
+    return M[np.flatnonzero(np.diff(M.indptr))]
+
+
 def rigid_unit_vector_rows(orbits, vectors, clusters):
     """
     Ties making co-occupied units move and fluctuate as rigid wholes.
@@ -482,7 +523,7 @@ def rigid_unit_vector_rows(orbits, vectors, clusters):
 
     Returns
     -------
-    rows : ndarray, (r, len(vectors))
+    rows : scipy.sparse.csr_matrix, (r, len(vectors))
         Each row ``M`` states ``M @ theta = 0``.
 
     """
@@ -498,12 +539,7 @@ def rigid_unit_vector_rows(orbits, vectors, clusters):
             for m, o in zip(c.members, c.offsets):
                 unit[m] = (c.members[0], c.offsets[0], o)
 
-    def sigma(p):
-        M = np.zeros((3, len(vectors)))
-        for k, v in zip(index[p], value[p]):
-            if k >= 0:
-                M[:, k] += v
-        return M
+    sigma = lambda p: (index[p], value[p])
 
     rows = []
     for p in orbits.representatives():
@@ -515,11 +551,8 @@ def rigid_unit_vector_rows(orbits, vectors, clusters):
         ref = lookup.get((a0, b0, tuple(R + oa - oa0 - ob + ob0)))
         if ref is None or ref == p:
             continue
-        rows.append(sigma(p) - sigma(ref))
-    if not rows:
-        return np.zeros((0, len(vectors)))
-    M = np.vstack(rows)
-    return M[np.any(np.abs(M) > 1e-12, axis=1)]
+        rows.append((sigma(p), sigma(ref)))
+    return _tie_rows(rows, 3, len(vectors))
 
 
 _SYM = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
@@ -691,7 +724,7 @@ def rigid_unit_tensor_rows(orbits, tensors, clusters):
 
     Returns
     -------
-    rows : ndarray, (r, len(tensors))
+    rows : scipy.sparse.csr_matrix, (r, len(tensors))
 
     """
 
@@ -706,12 +739,7 @@ def rigid_unit_tensor_rows(orbits, tensors, clusters):
             for m, o in zip(c.members, c.offsets):
                 unit[m] = (c.members[0], c.offsets[0], o)
 
-    def field(p):
-        M = np.zeros((9, len(tensors)))
-        for k, t in zip(index[p], value[p]):
-            if k >= 0:
-                M[:, k] += t.ravel()
-        return M
+    field = lambda p: (index[p], value[p])
 
     rows = []
     for p in orbits.representatives():
@@ -723,8 +751,5 @@ def rigid_unit_tensor_rows(orbits, tensors, clusters):
         ref = lookup.get((a0, b0, tuple(R + oa - oa0 - ob + ob0)))
         if ref is None or ref == p:
             continue
-        rows.append(field(p) - field(ref))
-    if not rows:
-        return np.zeros((0, len(tensors)))
-    M = np.vstack(rows)
-    return M[np.any(np.abs(M) > 1e-12, axis=1)]
+        rows.append((field(p), field(ref)))
+    return _tie_rows(rows, 9, len(tensors))

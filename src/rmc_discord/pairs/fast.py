@@ -235,7 +235,10 @@ def forward(model, result, volume=None, h=None, widths=None, projection=None, ch
                 part = F.real if trig == "cos" else -F.imag
                 acc = np.einsum("am,ma->m", part, wq)
                 if thermal:
-                    acc *= dw[ui] * dw[uj]
+                    # a fixed thermal-diffuse term carries 1 - exp(-W_i - W_j) instead (PairModel._self_term)
+                    acc *= dw[ui] * dw[uj] if block.report else 1 - dw[ui] * dw[uj]
+                elif not block.report:
+                    continue
                 if block.amplitude is not None:
                     acc *= a2[:, ai] if self_pair else a[:, ai] * a[:, aj]
                 out += acc * (s / len(operators))

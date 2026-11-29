@@ -24,7 +24,7 @@ class DataPresenter(BasePresenter):
             return self.update_status("Choose a data file.")
         self.update_processing("Loading data.", 5)
         self.run_task(self.model.load, self.load_complete, data, norm, subtract, subtract_norm,
-                      self.view.get_background_mode())
+                      self.view.get_background_mode(), self.view.get_background_scale())
 
     def load_complete(self, loaded):
         self.model.set_loaded(loaded)
@@ -48,7 +48,10 @@ class DataPresenter(BasePresenter):
             return self.update_status("Load data first.")
         if self.model.session.structure is None:
             return self.update_status("Load a CIF first (Structure).")
-        params = self.view.get_sampling()
+        try:
+            params = self.view.get_sampling()
+        except ValueError as error:  # unreadable excluded planes
+            return self.update_status(str(error))
         if params is None:
             return self.update_invalid()
         self.update_processing("Sampling.", 5)
@@ -60,13 +63,14 @@ class DataPresenter(BasePresenter):
         self.model.session.set_sample(self.model.display, sample)
         self.view.set_sample_info(
             f"{summary['points']:,} observations ({summary['held']:,} held out) from {summary['bins']:,} measured "
-            f"bins ({summary['bragg']:,} near Bragg peaks, {summary['rings']:,} on powder rings, rest outside |Q| "
+            f"bins ({summary['bragg']:,} near Bragg peaks, {summary['rings']:,} on powder rings, "
+            f"{summary.get('planes', 0):,} on excluded planes, rest outside |Q| "
             "or merged with equivalents). Check \"Show Masked Points\" on the Slice tab to see the masks."
         )
         if self.view.get_view()[0] == "planes":  # show what was sampled (drawn by update_slice)
-            self.view.view_combo.blockSignals(True)
-            self.view.view_combo.setCurrentIndex(1)
-            self.view.view_combo.blockSignals(False)
+            self.view.show_combo.blockSignals(True)
+            self.view.show_combo.setCurrentIndex(1)
+            self.view.show_combo.blockSignals(False)
         self.update_slice()
         self.update_complete(f"{len(sample):,} observations!")
 

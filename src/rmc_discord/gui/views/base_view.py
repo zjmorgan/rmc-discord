@@ -117,6 +117,17 @@ def short(widget, width=90):
     widget.setMaximumWidth(width)
     return widget
 
+def with_extension(filename, filters):
+    """``filename`` ending in an extension of the file ``filters`` (e.g. ``"HDF5 files (*.h5)"``), the first one added if not."""
+
+    import re
+
+    extensions = [e.lower() for e in re.findall(r"\*(\.[A-Za-z0-9]+)", filters or "")]
+    if not filename or not extensions or pathlib.Path(filename).suffix.lower() in extensions:
+        return filename
+    return filename + extensions[0]
+
+
 class BaseView(QWidget):
     cam_ready = Signal()
 
@@ -368,13 +379,14 @@ class BaseView(QWidget):
         lattice_layout.addWidget(QLabel("Å"), 0, 6)
         lattice_layout.addWidget(QLabel("°"), 1, 6)
 
-        names = ["Group:", "Channels:", "r max:", "Orbits:", "Coefficients:", "Free:"]
+        names = ["Group:", "Channels:", "r max:", "Orbits:", "Coefficients:", "Free:", "Clusters:"]
         self.model_lines = [QLineEdit() for _ in names]
         model_layout = QGridLayout()
         for i, (name, line) in enumerate(zip(names, self.model_lines)):
             line.setReadOnly(True)
             model_layout.addWidget(QLabel(name, self), i // 3, 2 * (i % 3))
-            model_layout.addWidget(line, i // 3, 2 * (i % 3) + 1)
+            span = 5 if name == "Clusters:" else 1  # the last line holds a longer summary
+            model_layout.addWidget(line, i // 3, 2 * (i % 3) + 1, 1, span)
 
         lattice_tab = QWidget()
         lattice_tab.setLayout(lattice_layout)
@@ -465,8 +477,9 @@ class BaseView(QWidget):
         for line, v, fmt in zip(self.lattice_lines, (a, b, c, alpha, beta, gamma), ["{:.5f}"] * 3 + ["{:.3f}"] * 3):
             line.setText(fmt.format(v))
 
-    def set_model_info(self, group, channels, r_max, n_orbits, n_coefficients, n_free):
-        values = [str(group), str(channels), str(r_max), str(n_orbits), str(n_coefficients), str(n_free)]
+    def set_model_info(self, group, channels, r_max, n_orbits, n_coefficients, n_free, clusters=""):
+        values = [str(group), str(channels), str(r_max), str(n_orbits), str(n_coefficients), str(n_free),
+                  str(clusters)]
         for line, v in zip(self.model_lines, values):
             line.setText(v)
 
@@ -596,9 +609,9 @@ class BaseView(QWidget):
         return self._remember_dir(filename)
 
     def save_file_dialog(self, title, filters, directory=""):
-        filename, _ = QFileDialog.getSaveFileName(self, title, directory or self._dialog_dir(), filters,
-                                                  options=QFileDialog.DontUseNativeDialog)
-        return self._remember_dir(filename)
+        filename, chosen = QFileDialog.getSaveFileName(self, title, directory or self._dialog_dir(), filters,
+                                                       options=QFileDialog.DontUseNativeDialog)
+        return self._remember_dir(with_extension(filename, chosen or filters))
 
     # ------------------------------------------------------------------
     # axes

@@ -84,9 +84,14 @@ class CorrelationsModel(BaseModel):
         """
         Pair vectors on the plane ``(hkl) . [uvw] = d`` within ``tol``.
 
-        Returns in-plane Cartesian coordinates (Angstrom) along ``e1``, the
-        shortest lattice direction in the plane, and ``e2 = n x e1``, with
-        coincident vectors of different site pairs averaged, or None.
+        Returns the in-plane coordinates of each vector in lattice units
+        along the two shortest in-plane directions ``[u1]`` and ``[u2]``
+        (``s``, ``t``; ``u2`` at an acute angle to ``u1``), the shear and
+        aspect that draw them with the true metric (as the reciprocal-space
+        maps: ``x = s + skew t``, ``y = t``), and Cartesian coordinates
+        (Angstrom) along ``e1 = [u1]`` and the in-plane perpendicular ``e2``
+        on the side of ``[u2]``, with coincident vectors of different site
+        pairs averaged; or None.
         """
         c = self.filtered(pair, 0.0, r_max)
         hkl = np.asarray(hkl, float)
@@ -97,9 +102,11 @@ class CorrelationsModel(BaseModel):
         n = n / np.linalg.norm(n)
         on = np.abs(c.r @ B @ hkl - d) <= tol
         directions = in_plane_directions(hkl, A)
-        e1 = A @ directions[0]
-        e1 = e1 / np.linalg.norm(e1)
+        a1, a2 = A @ directions[0], A @ directions[1]
+        e1 = a1 / np.linalg.norm(a1)
         e2 = np.cross(n, e1)
+        if a2 @ e2 < 0:  # [u2] up: view the plane from the side that keeps the basis right-handed on screen
+            e2 = -e2
         r, value, error, count = c.r[on], c.value[on], c.error[on], np.maximum(c.count[on], 1)
         if len(r):
             _, first, inverse = np.unique(np.round(r, 4), axis=0, return_index=True, return_inverse=True)
@@ -108,7 +115,12 @@ class CorrelationsModel(BaseModel):
             value = np.bincount(inverse, count * value) / w
             error = np.sqrt(np.bincount(inverse, (count * error) ** 2)) / w
             r = r[first]
-        return {"x": r @ e1, "y": r @ e2, "value": value, "error": error, "directions": directions,
+        inplane = r - np.outer(r @ n, n)
+        M = np.array([[a1 @ a1, a1 @ a2], [a1 @ a2, a2 @ a2]])
+        st = np.linalg.solve(M, np.array([inplane @ a1, inplane @ a2])) if len(r) else np.zeros((2, 0))
+        return {"x": r @ e1, "y": r @ e2, "s": st[0], "t": st[1], "value": value, "error": error,
+                "directions": directions, "skew": float(a2 @ e1 / np.linalg.norm(a1)),
+                "aspect": float(a2 @ e2 / np.linalg.norm(a1)),
                 "axes": np.array([[A @ u @ e1, A @ u @ e2] for u in directions]), "hkl": hkl, "d": d}
 
     def save(self, filename):
@@ -119,17 +131,29 @@ class CorrelationsModel(BaseModel):
 
 
 def in_plane_directions(hkl, A, n=6):
-    """The two shortest independent lattice directions [uvw] with ``hkl . uvw = 0``."""
+    """
+    Two short independent lattice directions [uvw] with ``hkl . uvw = 0``, drawn right and up.
+
+    The first is the shortest, preferring fewer nonzero and negative
+    components ([100] over [110]); the second the shortest independent one
+    at an acute or right angle to it, preferring non-negative components
+    (hexagonal (001): [100] and [110] at 60 degrees, cubic (001): [100] and
+    [010]).
+    """
     g = np.arange(-n, n + 1)
     u = np.array(np.meshgrid(g, g, g, indexing="ij")).reshape(3, -1).T
     u = u[(u @ np.asarray(hkl) == 0) & np.any(u != 0, axis=1)]
     divisor = np.gcd.reduce(np.abs(u), axis=1)
     u = np.unique(u[divisor == 1], axis=0)
-    length = np.linalg.norm(u @ A.T, axis=1)
-    order = np.lexsort((-u[:, 2], -u[:, 1], -u[:, 0], np.round(length, 6)))
-    u = u[order]
-    first = u[0]
-    for v in u[1:]:
-        if np.linalg.norm(np.cross(A @ first, A @ v)) > 1e-6 * np.linalg.norm(A @ first) * np.linalg.norm(A @ v):
+    length = np.round(np.linalg.norm(u @ A.T, axis=1), 6)
+    nonzero, negative = np.sum(u != 0, axis=1), np.sum(u < 0, axis=1)
+    order = np.lexsort((-u[:, 2], -u[:, 1], -u[:, 0], negative, nonzero, length))
+    first = u[order[0]]
+    a = A @ first
+    order2 = np.lexsort((-u[:, 2], -u[:, 1], -u[:, 0], nonzero, negative, length))
+    for v in u[order2]:
+        b = A @ v
+        if np.linalg.norm(np.cross(a, b)) > 1e-6 * np.linalg.norm(a) * np.linalg.norm(b) and a @ b >= -1e-9:
             return np.array([first, v])
     raise ValueError("no in-plane lattice directions")
+

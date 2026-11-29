@@ -31,38 +31,70 @@ BACKEND = "numba"
 
 
 def _fused(h, orbits, n_col, operators, widths, projection, weight, index, coef, features, factors,
-           sine=False, self_pair=None, tile=65536):
+           sine=False, self_pair=None, tile=65536, units=None, b=None):
     """
     Design matrix by :func:`~rmc_discord.pairs.kernels.accumulate_rows`.
 
     ``features(hw) -> phi (t, m)`` and ``factors(hw) -> (f, fself)``
     give the per-row quantities at the operated indices ``hw = h @ W``;
-    pairs carrying no column are skipped.
+    pairs carrying no column are skipped. With ``units``
+    (:func:`~rmc_discord.pairs.units.unit_pairs`, scattering lengths ``b``
+    per site, ``weight = b_i b_j``), the factored unit pairs are summed
+    through unit structure factors: the columns are then valid only for
+    coefficients satisfying the unit constraints.
     """
 
-    from rmc_discord.pairs.kernels import accumulate_rows
+    from rmc_discord.pairs.kernels import accumulate_rows, accumulate_unit_rows
 
-    keep = np.flatnonzero((index >= 0).any(1))
+    weight = np.broadcast_to(np.asarray(weight, dtype=float), (len(orbits),))
+    explicit = np.arange(len(orbits)) if units is None else units.explicit
+    keep = explicit[(index[explicit] >= 0).any(1)]
+    full_index, full_coef = index, coef
     d = np.ascontiguousarray(orbits.d[keep], dtype=float)
     si = np.ascontiguousarray(orbits.i[keep])
     sj = np.ascontiguousarray(orbits.j[keep])
     selfp = np.zeros(len(keep), bool) if self_pair is None else np.ascontiguousarray(self_pair[keep])
     index = np.ascontiguousarray(index[keep])
     coef = np.ascontiguousarray(coef[keep], dtype=float)
-    weight = np.broadcast_to(np.asarray(weight, dtype=float), (len(orbits),))[keep]
+    weight = weight[keep]
+    if units is not None:
+        rep = units.centre
+        ud = np.ascontiguousarray(orbits.d[rep], dtype=float)
+        uindex = np.ascontiguousarray(full_index[rep])
+        ucoef = np.ascontiguousarray(full_coef[rep], dtype=float)
+        ui, uj = np.ascontiguousarray(units.ui), np.ascontiguousarray(units.uj)
+        b = np.asarray(b, dtype=float)
 
     A = np.zeros((len(h), n_col))
     for W in operators:
         W = np.asarray(W, dtype=float)
         w = weight * bin_factor(d @ W.T, widths, projection) if widths is not None else weight
         w = np.ascontiguousarray(w)
+        if units is not None:
+            DW = ud @ W.T
+            if widths is not None:
+                uw = bin_factor(DW, widths, projection)
+                eps = 1e-4  # central differences of the bin factor (rotated pair vectors)
+                ug = np.stack([(bin_factor(DW + eps * e, widths, projection) - bin_factor(DW - eps * e, widths,
+                                                                                            projection)) / (2 * eps)
+                               for e in np.eye(3)], axis=1)
+            else:
+                uw, ug = np.ones(len(rep)), np.zeros((len(rep), 3))
+            uw, ug = np.ascontiguousarray(uw, dtype=float), np.ascontiguousarray(ug, dtype=float)
         for start in range(0, len(h), tile):
             hw = np.ascontiguousarray(h[start : start + tile] @ W)
             f, fself = factors(hw)
             f = np.ascontiguousarray(f, dtype=float)
             fself = f if fself is None else np.ascontiguousarray(fself, dtype=float)
             phi = np.ascontiguousarray(features(hw), dtype=float)
-            accumulate_rows(hw, d, w, si, sj, selfp, f, fself, sine, index, coef, phi, A[start : start + tile])
+            out = A[start : start + tile]
+            if len(keep):
+                accumulate_rows(hw, d, w, si, sj, selfp, f, fself, sine, index, coef, phi, out)
+            if units is not None:
+                F, G = units.structure_factors(hw, b, f, W, moments=widths is not None)
+                accumulate_unit_rows(hw, ud, uw, ug, ui, uj, np.ascontiguousarray(F.real),
+                                     np.ascontiguousarray(F.imag), np.ascontiguousarray(G.real),
+                                     np.ascontiguousarray(G.imag), sine, uindex, ucoef, phi, out)
     return A / len(operators)
 
 
@@ -191,6 +223,7 @@ def design_matrix(
     operators=None,
     projection=None,
     backend=None,
+    units=None,
 ):
     r"""
     Intensity per unit covariance of each pair orbit.
@@ -241,6 +274,12 @@ def design_matrix(
     backend : {"numba", "numpy"}, optional
         Fused threaded kernel or NumPy reference; :data:`BACKEND` by
         default.
+    units : UnitPairs, optional
+        Rigid units factored out of the pair sums
+        (:func:`~rmc_discord.pairs.units.unit_pairs`, numba backend; also
+        for the size-effect and displacement matrices): the columns are
+        then valid only for coefficients satisfying the unit
+        constraints, i.e. for ``A @ c`` and ``A @ N``.
 
     Returns
     -------
@@ -258,7 +297,7 @@ def design_matrix(
     if (backend or BACKEND) == "numba":
         return _fused(h, orbits, orbits.n_orbits, operators, widths, projection, b[orbits.i] * b[orbits.j],
                       orbits.orbit[:, None], np.ones((len(orbits), 1, 1)), lambda hw: np.ones((len(hw), 1)),
-                      _thermal_factors(structure, U6, thermal))
+                      _thermal_factors(structure, U6, thermal), units=units, b=b)
     tile = max(1, max_elements // max(1, len(orbits)))
 
     A = np.zeros((len(h), orbits.n_orbits))
@@ -297,6 +336,7 @@ def size_effect_design_matrix(
     operators=None,
     projection=None,
     backend=None,
+    units=None,
 ):
     r"""
     Intensity per unit size-effect coefficient.
@@ -352,7 +392,8 @@ def size_effect_design_matrix(
     U6 = _tensor_components(sites.U)
     if (backend or BACKEND) == "numba":
         return _fused(h, orbits, len(vectors), operators, widths, projection, b[orbits.i] * b[orbits.j],
-                      index, value, structure.Q, _thermal_factors(structure, U6, thermal), sine=True)
+                      index, value, structure.Q, _thermal_factors(structure, U6, thermal), sine=True,
+                      units=units, b=b)
     tile = max(1, max_elements // max(1, 3 * len(orbits)))
 
     A = np.zeros((len(h), len(vectors)))
@@ -396,6 +437,7 @@ def displacement_design_matrix(
     operators=None,
     projection=None,
     backend=None,
+    units=None,
 ):
     r"""
     Intensity per unit displacement-displacement coefficient.
@@ -448,7 +490,7 @@ def displacement_design_matrix(
         V6 = _tensor_components(value.reshape(-1, 3, 3)).reshape(value.shape[:2] + (6,))
         return _fused(h, orbits, len(tensors), operators, widths, projection, b[orbits.i] * b[orbits.j],
                       index, V6, lambda hw: _quadratic_components(structure.Q(hw)),
-                      _thermal_factors(structure, U6, thermal))
+                      _thermal_factors(structure, U6, thermal), units=units, b=b)
     tile = max(1, max_elements // max(1, 6 * len(orbits)))
 
     A = np.zeros((len(h), len(tensors)))

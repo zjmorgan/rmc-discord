@@ -132,6 +132,19 @@ class Volume:
             lattice=self.lattice,
         )
 
+    def __mul__(self, factor):
+        """Volume scaled by a number, e.g. ``0.9 * background`` (variance by its square)."""
+        factor = float(factor)
+        return Volume(
+            signal=factor * self.signal,
+            variance=factor**2 * self.variance,
+            edges=self.edges,
+            W=self.W,
+            lattice=self.lattice,
+        )
+
+    __rmul__ = __mul__
+
     def __sub__(self, other):
         """Difference of two volumes on the same grid."""
         if self.shape != other.shape or not np.allclose(self.W, other.W):

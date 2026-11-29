@@ -32,7 +32,18 @@ def test_occupancy_fit_recovers_coefficients_and_scale(tetragonal):
     obs, c = synthetic(model, np.random.default_rng(0))
     fit = model.fit(obs, background="polynomial", degree=1)
     assert np.isclose(fit.refinement.scale, 1.3, rtol=1e-3)
-    assert np.allclose(fit.refinement.c, c, atol=5 * fit.refinement.esd.max() + 1e-6)
+    # orbits with identical columns (same distance, indistinguishable) are determined only as
+    # c_a + rho c_b: compare that combination for them and the coefficients for the others
+    A = model.design(obs.h, obs.widths, obs.projection)
+    norms = np.linalg.norm(A, axis=0)
+    corr = (A.T @ A) / np.outer(norms, np.where(norms > 0, norms, 1))
+    a, b = np.nonzero(np.triu(np.abs(corr) > 1 - 1e-6, 1))
+    tol = 5 * fit.refinement.esd.max() + 1e-6
+    assert len(a) >= fit.ties > 0  # some collinear pairs are tied by the constraints already
+    rho = (A[:, b] * A[:, a]).sum(0) / (A[:, a] ** 2).sum(0)
+    assert np.allclose(fit.refinement.c[a] + rho * fit.refinement.c[b], c[a] + rho * c[b], atol=2 * tol)
+    other = np.setdiff1d(np.arange(len(c)), np.concatenate([a, b]))
+    assert np.allclose(fit.refinement.c[other], c[other], atol=tol)
     assert 0.5 < fit.chi2_test < 2.0 and fit.n_test == obs.held.sum()
     table = model.tables(fit)["occupancy"]
     o = model.blocks[0].orbits
@@ -40,6 +51,24 @@ def test_occupancy_fit_recovers_coefficients_and_scale(tetragonal):
     assert np.allclose(model.predict(fit, obs.h[:5], obs.widths, obs.projection),
                        fit.refinement.predict(model.design(obs.h[:5], obs.widths, obs.projection),
                                               fit.background(obs.h[:5])))
+
+
+@pytest.mark.parametrize("size_effect", [False, True])
+def test_projected_normal_equations_match_full(tetragonal, size_effect):
+    # free-parameter Gram matrices (pilot ties) give the refinement of the full orbit equations
+    model = PairModel(tetragonal, ModelSpec(r_max=6.0, cluster_distance=1.0, size_effect=size_effect))
+    obs, _ = synthetic(model, np.random.default_rng(3))
+    full = model.fit(obs, background="polynomial", degree=1, pilot=None)
+    n_train = int((~obs.held).sum())
+    fast = model.fit(obs, background="polynomial", degree=1, pilot=n_train - 1)
+    assert fast.refinement.params is not None and full.refinement.params is None
+    assert fast.ties == full.ties
+    assert np.isclose(fast.chi2_train, full.chi2_train, rtol=1e-8)
+    assert np.isclose(fast.chi2_test, full.chi2_test, rtol=1e-8)
+    assert np.isclose(fast.refinement.scale, full.refinement.scale, rtol=1e-8)
+    assert np.allclose(fast.refinement.c, full.refinement.c, rtol=1e-7, atol=1e-9)  # zero coefficients: roundoff
+    assert np.allclose(fast.refinement.esd, full.refinement.esd, rtol=1e-6, atol=1e-11)
+    assert np.allclose(fast.refinement.background, full.refinement.background, rtol=1e-7, atol=1e-10)
 
 
 @pytest.mark.parametrize("difference", [False, True])
@@ -61,9 +90,78 @@ def test_isotropic_magnetic_fit(tetragonal, difference):
 def test_structural_channels_build(tetragonal):
     spec = ModelSpec(r_max=5.0, cluster_distance=1.0, size_effect=True, displacement=True)
     model = PairModel(tetragonal, spec)
-    assert [b.name for b in model.blocks] == ["occupancy", "size effect", "displacement"]
+    assert [b.name for b in model.blocks] == ["occupancy", "size effect", "displacement", "thermal diffuse"]
+    assert not model.blocks[-1].report and model.blocks[-1].parameterization.n_free == 0
     h = np.random.default_rng(2).uniform(-3, 3, (20, 3))
     assert model.design(h).shape == (20, model.n_coefficients)
+    no_self = PairModel(tetragonal, ModelSpec(r_max=5.0, cluster_distance=1.0, size_effect=True, displacement=True,
+                                              self_term=False))
+    assert [b.name for b in no_self.blocks] == ["occupancy", "size effect", "displacement"]
+
+
+def fcc_mixed(U=0.004):
+    """fcc with Ni and Cr sharing every position (occupancy 1/2 each)."""
+    import tempfile
+    from pathlib import Path
+
+    from rmc_discord.crystal.structure import Crystal
+    from rmc_discord.pairs import Structure
+
+    cif = f"""data_x
+_cell_length_a 3.6
+_cell_length_b 3.6
+_cell_length_c 3.6
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_name_H-M_alt 'F m -3 m'
+_space_group_IT_number 225
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_U_iso_or_equiv
+Ni1 Ni 0 0 0 0.5 {U}
+Cr1 Cr 0 0 0 0.5 {U}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "fcc.cif"
+        path.write_text(cif)
+        return Structure.from_crystal(Crystal.from_cif(str(path)))
+
+
+def test_self_term_is_single_site_thermal_diffuse():
+    structure = fcc_mixed(U=0.004)
+    model = PairModel(structure, ModelSpec(active=["Ni1", "Cr1"], r_max=4.0, cluster_distance=0.5,
+                                           occupancy=True, displacement=True))
+    block = model.blocks[-1]
+    assert block.name == "thermal diffuse"
+    h = np.random.default_rng(0).uniform(-5, 5, (50, 3))
+    y = block.design(h, None, None, None) @ block.parameterization.c0
+    sites = block.sites
+    Q2 = np.sum(structure.Q(h) ** 2, axis=1)
+    expected = np.sum(sites.b**2 * sites.occupancy) * (1 - np.exp(-Q2 * 0.004))
+    assert np.allclose(y, expected)
+
+
+def test_mixed_site_displacive_channels_have_no_null_directions():
+    structure = fcc_mixed(U=0.003)
+    spec = ModelSpec(active=["Ni1", "Cr1"], r_max=6.0, cluster_distance=0.5, size_effect=True, displacement=True)
+    model = PairModel(structure, spec)
+    h = np.random.default_rng(1).uniform(-4, 4, (3000, 3))
+    A = model.design(h)
+    par = stack_parameterizations(*[b.parameterization for b in model.blocks])
+    X = A @ par.N
+    X = X / np.linalg.norm(X, axis=0)
+    assert np.linalg.svd(X, compute_uv=False).min() > 1e-6
+    # without the collapse the species pairs of each pair vector are inseparable
+    raw = PairModel(structure, ModelSpec(**{**spec.__dict__, "collapse": False}))
+    Xr = raw.design(h) @ stack_parameterizations(*[b.parameterization for b in raw.blocks]).N
+    Xr = Xr / np.linalg.norm(Xr, axis=0)
+    assert np.linalg.svd(Xr, compute_uv=False).min() < 1e-6
 
 
 def test_identifiability_ties_join_indistinguishable_orbits(tetragonal):
@@ -164,3 +262,14 @@ def test_displacement_plane_and_axis(tetragonal):
     sizes = [{b.name: b.n for b in m.blocks} for m in (full, layer, chain)]
     for name in ("size effect", "displacement"):
         assert sizes[0][name] > sizes[1][name] > 0 and sizes[0][name] > sizes[2][name] > 0
+
+
+def test_realizability_report(tetragonal):
+    model = PairModel(tetragonal, ModelSpec(r_max=6.0, cluster_distance=1.0, collapse=False))
+    obs, _ = synthetic(model, np.random.default_rng(0))
+    fit = model.fit(obs, background="polynomial", degree=1)
+    report = model.realizability(fit)
+    assert report["pairs"] > 0 and report["over"] == 0 and report["max"] < 1
+    fit.refinement.c = fit.refinement.c * 50  # inflated correlations, as from a wrong scale
+    inflated = model.realizability(fit)
+    assert inflated["over"] > 0 and inflated["max"] > 1

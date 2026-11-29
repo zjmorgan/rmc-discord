@@ -160,7 +160,8 @@ def find_clusters(
     sites : Sites
         Participating positions.
     cluster_distance : float
-        Positions closer than this (Angstrom) are grouped.
+        Positions closer than this (Angstrom) are grouped; coincident
+        positions (closer than 0.1 A) always are.
     tol : float, optional
         Tolerance on the occupancy sum of an exclusive cluster.
     occupancy_tol : float, optional
@@ -183,6 +184,8 @@ def find_clusters(
 
     """
 
+    # positions sharing a site (e.g. a mixed Fe/Mn site) are always alternatives, even with a zero distance
+    cluster_distance = max(cluster_distance, 0.1)
     contacts = find_contacts(structure, sites, cluster_distance)
     neighbors = [[] for _ in range(len(sites))]
     for i, j, R in zip(contacts.i, contacts.j, contacts.R):

@@ -194,3 +194,56 @@ def test_unit_rules_hold_for_rigid_groups():
     assert np.allclose(rows @ c, 0, atol=1e-12)
     fixed = fixed_cluster_orbits(orbits, sites, clusters)
     assert np.allclose(fixed[1], 0.7 * 0.3)
+
+
+@pytest.mark.parametrize("shape, rank", [((400, 60), 45), ((60, 60), 30), ((20, 60), 20), ((300, 40), 40)])
+def test_null_space_matches_scipy(shape, rank):
+    import scipy.linalg
+
+    from rmc_discord.pairs.constraints import null_space
+
+    rng = np.random.default_rng(0)
+    A = rng.normal(size=(shape[0], rank)) @ rng.normal(size=(rank, shape[1]))
+    A = np.vstack([A, A[:5]])  # duplicated rows, as repeated constraint rows
+    ours, ref = null_space(A), scipy.linalg.null_space(A)
+    assert ours.shape == ref.shape
+    assert np.allclose(ours.T @ ours, np.eye(ours.shape[1]))
+    assert np.allclose(A @ ours, 0, atol=1e-9 * np.abs(A).max())
+    assert np.allclose(ours @ (ours.T @ ref), ref, atol=1e-9)  # same subspace
+
+
+def test_tie_elimination_matches_dense_solution():
+    # pair ties (with scales, a consistent and an inconsistent cycle), a sum rule and fixed values
+    import scipy.linalg
+
+    from rmc_discord.pairs.constraints import parameterize
+
+    rng = np.random.default_rng(1)
+    n = 40
+    rows = []
+    for a, b in rng.integers(0, n, (30, 2)):
+        if a != b:
+            r = np.zeros(n)
+            r[a], r[b] = 1.0, -rng.choice([1.0, 2.0, 0.5])
+            rows.append(r)
+    r = np.zeros(n); r[[3, 4]] = 1, -1; rows.append(r)
+    r = np.zeros(n); r[[4, 5]] = 1, -1; rows.append(r)
+    r = np.zeros(n); r[[5, 3]] = 1, -2; rows.append(r)  # inconsistent cycle: 3, 4, 5 forced to zero
+    r = np.zeros(n); r[:10] = 1.0; rows.append(r)  # dense sum rule
+    rows = np.array(rows)
+    feasible = scipy.linalg.null_space(rows) @ rng.normal(size=scipy.linalg.null_space(rows).shape[1])
+    index = np.flatnonzero(np.abs(feasible) > 1e-3)[:2]
+    assert len(index) == 2
+    fixed = (index, feasible[index])
+    par = parameterize(n, fixed, rows)
+    free = np.ones(n, bool)
+    free[fixed[0]] = False
+    Mf = rows[:, free]
+    rhs = -rows[:, ~free] @ fixed[1]
+    ref_x = np.linalg.lstsq(Mf, rhs, rcond=None)[0]
+    ref_N = scipy.linalg.null_space(Mf)
+    assert par.N.shape[1] == ref_N.shape[1]
+    assert np.allclose(par.c0[free], ref_x, atol=1e-10)
+    Nf = par.N[free]
+    assert np.allclose(Nf.T @ Nf, np.eye(Nf.shape[1]))
+    assert np.allclose(Nf @ (Nf.T @ ref_N), ref_N, atol=1e-9)

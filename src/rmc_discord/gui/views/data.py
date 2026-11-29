@@ -68,7 +68,11 @@ class DataView(BaseView):
         self.background_combo.setToolTip("How a background without its own normalization is subtracted. Auto "
                                          "compares its scale with the data counts and the normalized data. With a "
                                          "background normalization, data/norm − bkg/bkg_norm is used.")
-        grid.addLayout(row(QLabel("Background is:"), self.background_combo), 4, 1)
+        self.background_scale_line = short(_line("1", 0, 1e6), 70)
+        self.background_scale_line.setToolTip("Factor c on the background, e.g. (data − c·bkg)/norm "
+                                              "(transmission or counting-time mismatch); 1 by default.")
+        grid.addLayout(row(QLabel("Background is:"), self.background_combo, QLabel("Background scale:"),
+                           self.background_scale_line), 4, 0, 1, 3)
         grid.addWidget(self.data_info, 5, 0, 1, 2)
         grid.addWidget(self.load_button, 5, 2)
         layout.addWidget(files_box)
@@ -88,6 +92,11 @@ class DataView(BaseView):
         self.extra_line.setToolTip("Data symmetry beyond the structure's (e.g. from merohedral twinning).")
         rows.addLayout(row(QLabel("Merge:"), self.merge_combo, QLabel("Extra symmetry:"), self.extra_line,
                             stretch=False))
+        self.planes_line = QLineEdit()
+        self.planes_line.setPlaceholderText("e.g. l = 0 ± 0.15; [1,1,0] = 2 ± 0.1 (r.l.u.)")
+        self.planes_line.setToolTip("Exclude slabs |h·n − value| ≤ half width (and their symmetry equivalents), "
+                                    "e.g. artefacts in the l = 0 plane. Separate several with ';'.")
+        rows.addLayout(row(QLabel("Exclude planes:"), self.planes_line))
         self.f_sys_line = short(_line("0.03", 0, 1))
         self.held_line = short(_line("0.1", 0, 0.9))
         self.sample_button = QPushButton("Sample", self)
@@ -101,13 +110,13 @@ class DataView(BaseView):
 
         view_box = QGroupBox("3-D view")
         rows = QVBoxLayout(view_box)
-        self.view_combo = QComboBox(self)
-        self.view_combo.addItems(["Data planes", "Observations", "Observations and masks"])
-        self.view_combo.setToolTip("Planes of the loaded volume (positions on the Slice tab), or the sampled "
+        self.show_combo = QComboBox(self)
+        self.show_combo.addItems(["Data planes", "Observations", "Observations and masks"])
+        self.show_combo.setToolTip("Planes of the loaded volume (positions on the Slice tab), or the sampled "
                                    "observations (the merged, symmetry-reduced bins) with the masked bins.")
         self.color_combo = QComboBox(self)
         self.color_combo.addItems(["Intensity", "Held out"])
-        rows.addLayout(row(QLabel("Show:"), self.view_combo, QLabel("Color:"), self.color_combo))
+        rows.addLayout(row(QLabel("Show:"), self.show_combo, QLabel("Color:"), self.color_combo))
         self.point_spin = QSpinBox(self)
         self.point_spin.setRange(1, 20)
         self.point_spin.setValue(3)
@@ -184,14 +193,14 @@ class DataView(BaseView):
         self.sample_button.clicked.connect(f)
 
     def connect_view(self, f):
-        self.view_combo.currentIndexChanged.connect(f)
+        self.show_combo.currentIndexChanged.connect(f)
         self.color_combo.currentIndexChanged.connect(f)
         self.point_spin.editingFinished.connect(f)
         self.max_points_spin.editingFinished.connect(f)
 
     def get_view(self):
         """``(mode, color, point size, max points)``, mode in {"planes", "observations", "masks"}."""
-        mode = ("planes", "observations", "masks")[self.view_combo.currentIndex()]
+        mode = ("planes", "observations", "masks")[self.show_combo.currentIndex()]
         color = ("intensity", "held out")[self.color_combo.currentIndex()]
         return mode, color, self.point_spin.value(), self.max_points_spin.value()
 
@@ -226,6 +235,11 @@ class DataView(BaseView):
     def get_background_mode(self):
         return ("auto", "after", "before")[self.background_combo.currentIndex()]
 
+    def get_background_scale(self):
+        """Factor c on the background (1 when the field is empty or invalid)."""
+        line = self.background_scale_line
+        return float(line.text()) if line.text().strip() and line.hasAcceptableInput() else 1.0
+
     def set_data_info(self, text):
         self.data_info.setText(text)
 
@@ -233,15 +247,18 @@ class DataView(BaseView):
         self.sample_info.setText(text)
 
     def get_sampling(self):
-        """|Q| range, Bragg radius, rings, error floor, merge mode, extra operators, held-out fraction."""
+        """|Q| range, Bragg radius, rings, error floor, merge mode, extra operators, held-out fraction, planes."""
         lines = [self.q_min_line, self.q_max_line, self.bragg_line, self.f_sys_line, self.held_line]
         if not all(line.hasAcceptableInput() for line in lines):
             return None
         merge = {0: "mean", 1: "first", 2: None}[self.merge_combo.currentIndex()]
         extra = tuple(op.strip() for op in self.extra_line.text().split(";") if op.strip())
+        from rmc_discord.gui.models.data import parse_planes
+
+        planes = parse_planes(self.planes_line.text())  # ValueError for unreadable text
         return (float(self.q_min_line.text()), float(self.q_max_line.text()), float(self.bragg_line.text()),
                 self.rings_box.isChecked(), float(self.f_sys_line.text()), merge, extra,
-                float(self.held_line.text()))
+                float(self.held_line.text()), planes)
 
     def get_slice(self):
         if not (self.slice_line.hasAcceptableInput() and self.thickness_line.hasAcceptableInput()):
@@ -270,7 +287,7 @@ class DataView(BaseView):
             step = max(1, len(points) // 50000)
             ax.scatter(points[::step, 0], points[::step, 1], s=0.5, c="k", alpha=0.3, transform=T + ax.transData)
         if masked:
-            for key, marker, color in (("bragg", "x", "red"), ("rings", "+", "orange")):
+            for key, marker, color in (("bragg", "x", "red"), ("rings", "+", "orange"), ("planes", "_", "purple")):
                 p = masked.get(key)
                 if p is not None and len(p):
                     ax.scatter(p[:, 0], p[:, 1], s=8, marker=marker, c=color, lw=0.6, transform=T + ax.transData,
@@ -278,8 +295,8 @@ class DataView(BaseView):
             if any(len(p) for p in masked.values() if p is not None):
                 ax.legend(fontsize=7, loc="upper right")
         fig.colorbar(mesh, ax=ax, shrink=0.8)
-        ax.set_xlabel(labels[0])
-        ax.set_ylabel(labels[1])
+        ax.set_xlabel(f"{labels[0]} (r.l.u.)")
+        ax.set_ylabel(f"{labels[1]} (r.l.u.)")
         ax.set_title(title)
         self.slice_plot.draw()
 

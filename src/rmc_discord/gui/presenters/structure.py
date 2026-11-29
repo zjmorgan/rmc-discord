@@ -79,4 +79,9 @@ class StructurePresenter(BasePresenter):
         mode, scale, show_inactive = self.view.get_display()
         active = self.model_labels() if mode == "Model Sites" else self.view.get_active_labels()
         style = self.model.unit_cell_atoms(active)
-        self.view.draw_atoms(style, self.model.cell_edges(), scale, show_inactive and mode != "Model Sites")
+        draw_bonds, max_bond = self.view.get_bonds()
+        bonds = None
+        if draw_bonds:
+            style, bonds = self.model.bonds(style, max_bond)
+        self.view.draw_atoms(style, self.model.cell_edges(), scale, show_inactive and mode != "Model Sites",
+                             bonds=bonds)

@@ -28,6 +28,8 @@ from rmc_discord.pairs.constraints import (
     Parameterization,
     affine_parameterization,
     collapse_parameterization,
+    collapse_rows,
+    field_groups,
     homometric_groups,
     parameterize,
     self_trace_rows,
@@ -45,12 +47,14 @@ from rmc_discord.pairs.design import (
     magnetic_design_matrix,
     size_effect_design_matrix,
 )
-from rmc_discord.pairs.normal import accumulate, held_out_chi2, refine_normal
+from rmc_discord.pairs.normal import NormalEquations, accumulate, held_out_chi2, parameter_transform, refine_normal
 from rmc_discord.pairs.output import to_correlations
 from rmc_discord.pairs.refine import background_basis, radial_background_basis
 from rmc_discord.pairs.rules import find_clusters
+from rmc_discord.pairs.units import unit_pairs
 from rmc_discord.pairs.selection import coset_operators
 from rmc_discord.pairs.symmetry import (
+    PairOrbits,
     coefficient_slots,
     pair_orbits,
     rigid_unit_tensor_rows,
@@ -60,6 +64,14 @@ from rmc_discord.pairs.symmetry import (
 )
 
 CHANNELS = ("occupancy", "size effect", "displacement", "spin")
+
+
+def range_label(r_max):
+    """``"12 Å"`` for a spherical pair range, ``"12 × 12 × 30 Å"`` for one per axis."""
+    r = np.atleast_1d(np.asarray(r_max, dtype=float))
+    if np.all(r == r[0]):
+        return f"{r[0]:g} Å"
+    return " × ".join(f"{v:g}" for v in r) + " Å"
 
 
 def _add_row(par, row, tol=1e-10):
@@ -72,14 +84,48 @@ def _add_row(par, row, tol=1e-10):
     as re-solving all rows. ``None`` if the row removes no free direction.
     """
 
-    from scipy.linalg import null_space
-
     rN = row @ par.N
     norm2 = rN @ rN
     if norm2 <= (tol * np.linalg.norm(row)) ** 2:
         return None
     shift = -(row @ par.c0) / norm2 * rN
-    return Parameterization(par.c0 + par.N @ shift, par.N @ null_space(rN[None]), par.residual)
+    return Parameterization(par.c0 + par.N @ shift, _complement(par.N, rN), par.residual)
+
+
+def _collinear(G, tol, chunk=2048):
+    """Column pairs ``i < j`` of a Gram matrix with correlation beyond ``1 - tol`` in magnitude, and the correlations."""
+    d = np.sqrt(np.maximum(np.diag(G), 1e-300))
+    I, J, C = [], [], []
+    for start in range(0, len(G), chunk):
+        rows = slice(start, start + chunk)
+        corr = G[rows] / np.outer(d[rows], d)
+        i, j = np.nonzero(np.abs(corr) > 1 - tol)
+        i = i + start
+        keep = j > i
+        I.append(i[keep]), J.append(j[keep]), C.append(corr[i[keep] - start, j[keep]])
+    cat = lambda x, t: np.concatenate(x) if x else np.zeros(0, t)
+    return cat(I, int), cat(J, int), cat(C, float)
+
+
+def _complement(N, v):
+    r"""
+    ``N Z`` with ``Z`` an orthonormal basis of the complement of ``v``.
+
+    A Householder reflection :math:`H = I - 2\mathbf{u}\mathbf{u}^\mathsf{T}`
+    taking :math:`\hat{\mathbf{v}}` to :math:`\mathbf{e}_1` has its other
+    columns orthonormal and orthogonal to :math:`\mathbf{v}`, so
+    :math:`NH` without its first column costs :math:`O(nk)` instead of the
+    :math:`O(nk^2)` of a null-space basis from an SVD.
+    """
+
+    v = np.asarray(v, float) / np.linalg.norm(v)
+    u = v.copy()
+    u[0] -= 1.0 if v[0] <= 0 else -1.0  # reflect onto -e1 or e1, avoiding cancellation
+    nu = np.linalg.norm(u)
+    if nu < 1e-15:  # v is already +-e1
+        return N[:, 1:].copy()
+    u /= nu
+    return (N - 2.0 * np.outer(N @ u, u))[:, 1:]
 
 
 @dataclass
@@ -92,8 +138,9 @@ class ModelSpec:
     active : list of str
         Labels of the sites with occupational/displacive disorder
         (default: the partially occupied ones).
-    r_max : float
-        Pair range in Angstrom.
+    r_max : float or tuple
+        Pair range in Angstrom, or ``(r_a, r_b, r_c)`` for an ellipsoidal
+        range with those reaches along a, b and c (see ``pair_orbits``).
     cylinder : tuple or None
         ``(axis, radius, half_length)`` for long pairs along a chain.
     cluster_distance : float
@@ -123,12 +170,28 @@ class ModelSpec:
         vectors (e.g. C2-C2 and O8-O8 between two carbonate units, or
         Fe1-Fe1 and Fe2-Fe2 at the same separation) differ only by their
         amplitude prefactor, so only their weighted sum is determined.
-        Tables report the weighted mean of each group.
+        Tables report the weighted mean of each group. The size-effect and
+        displacement coefficients of site pairs on one set of pair vectors
+        (e.g. the species pairs of a mixed site) are collapsed likewise.
+    self_term : bool
+        With the displacement channel, add the single-site thermal
+        diffuse scattering as a fixed term from the average structure,
+        :math:`b_i b_j c\\,(1 - e^{-W_i - W_j})\\cos(2\\pi\\mathbf{h}\\cdot
+        \\mathbf{d})` for each atom with itself and for the pairs of a
+        rigid (co-occupied) unit, which are present together and move
+        together. It is exact for Gaussian motion, sets the absolute scale
+        of displacement-only models, and leaves the displacement
+        coefficients to pairs of different atoms.
+    factor_units : bool
+        Sum the pairs between co-occupied units through unit structure
+        factors (:mod:`rmc_discord.pairs.units`) in the refinement pass,
+        one term per pair of unit centres instead of one per atom pair;
+        checked against the atom-pair sums before use.
 
     """
 
     active: list = None
-    r_max: float = 10.0
+    r_max: object = 10.0
     cylinder: tuple = None
     cluster_distance: float = 1.5
     occupancy: bool = True
@@ -145,6 +208,8 @@ class ModelSpec:
     thermal: bool = True
     extra: tuple = ()
     collapse: bool = True
+    self_term: bool = True
+    factor_units: bool = True
 
 
 @dataclass
@@ -161,15 +226,34 @@ class Block:
     fields: object = None
     columns: np.ndarray = None  # orbit index of each column for kind "orbit"
     fixed: tuple = None  # (index, value) of fixed columns, kind "orbit"
-    rows: np.ndarray = None  # homogeneous constraint rows, kind "orbit"
+    rows: np.ndarray = None  # homogeneous constraint rows
     amplitude: object = None  # magnetic amplitude(Q) -> (a, a2); None for nuclear channels
-    groups: np.ndarray = None  # vector group of each column (collapsed orbit channels)
+    groups: np.ndarray = None  # vector group of each column (collapsed channels)
     weights: np.ndarray = None  # amplitude weight of each column in its group sum
+    collapse: np.ndarray = None  # rows of the determined weighted total fields (vector and tensor channels)
+    report: bool = True  # False for fixed terms of the average structure (no correlation table)
+    raw: tuple = None  # (rows, fixed, parameterization) before the collapse, reused while rows and fixed are these
+    fast_design: object = None  # as design, with rigid units factored: valid on the constrained coefficients only
+
+    def uncollapsed(self):
+        """The parameterization of the fixed values and constraint rows before any collapse."""
+        if self.raw is not None and self.raw[0] is self.rows and self.raw[1] is self.fixed:
+            return self.raw[2]
+        rows = self.rows
+        if rows is not None and not hasattr(rows, "tocsr"):
+            rows = np.asarray(rows)
+        if rows is not None and not rows.shape[0]:
+            rows = None
+        par = parameterize(self.n, self.fixed, rows)
+        self.raw = (self.rows, self.fixed, par)
+        return par
 
     def finish(self, par):
         """The parameterization with unresolvable vector groups collapsed."""
         if self.groups is None:
             return par
+        if self.collapse is not None:
+            return collapse_rows(par, self.collapse)
         return collapse_parameterization(par, self.groups, self.weights)
 
 
@@ -261,12 +345,20 @@ class PairModel:
         self.clusters, self.active = clusters, active
         self.info.update(active=labels, clusters=len(clusters), orbits=orbits.n_orbits, fixed=len(fixed[0]))
         th = s.thermal
+        units = unit_pairs(orbits, active, clusters, st) if s.factor_units else None
+        if units is not None:
+            self.info.update(unit_pairs=len(units.centre), atom_pairs=len(orbits),
+                             factored_atom_pairs=units.n_atom_pairs)
         if s.occupancy:
             par = parameterize(orbits.n_orbits, fixed, rows)
             design = lambda h, w, p, o: design_matrix(h, orbits, active, st, widths=w, projection=p, operators=o,
                                                       thermal=th)
             block = Block("occupancy", orbits.n_orbits, par, design, orbits, active, "orbit",
                           columns=np.arange(orbits.n_orbits), fixed=fixed, rows=rows)
+            block.raw = (block.rows, block.fixed, par)
+            if units is not None:
+                block.fast_design = lambda h, w, p, o: design_matrix(h, orbits, active, st, widths=w, projection=p,
+                                                                     operators=o, thermal=th, units=units)
             if s.collapse:
                 reps = orbits.representatives()
                 block.groups, mult = vector_groups(orbits, active, exclude=fixed[0])
@@ -275,16 +367,82 @@ class PairModel:
             self.blocks.append(block)
         if s.size_effect:
             vectors = vector_orbits(orbits, st, active, exclude=fixed[0], axis=s.axis, plane=s.plane)
-            par = parameterize(len(vectors), None, rigid_unit_vector_rows(orbits, vectors, clusters))
+            rows_v = rigid_unit_vector_rows(orbits, vectors, clusters)
+            par = parameterize(len(vectors), None, rows_v)
             design = lambda h, w, p, o: size_effect_design_matrix(h, orbits, vectors, active, st, widths=w,
                                                                   projection=p, operators=o, thermal=th)
-            self.blocks.append(Block("size effect", len(vectors), par, design, orbits, active, "vector", vectors))
+            block = Block("size effect", len(vectors), par, design, orbits, active, "vector", vectors, rows=rows_v)
+            block.raw = (block.rows, block.fixed, par)
+            if units is not None:
+                block.fast_design = lambda h, w, p, o: size_effect_design_matrix(
+                    h, orbits, vectors, active, st, widths=w, projection=p, operators=o, thermal=th, units=units)
+            self.blocks.append(self._collapsed(block))
         if s.displacement:
             tensors = tensor_orbits(orbits, st, active, exclude=fixed[0], axis=s.axis, plane=s.plane)
-            par = parameterize(len(tensors), None, rigid_unit_tensor_rows(orbits, tensors, clusters))
+            rows_t = rigid_unit_tensor_rows(orbits, tensors, clusters)
+            par = parameterize(len(tensors), None, rows_t)
             design = lambda h, w, p, o: displacement_design_matrix(h, orbits, tensors, active, st, widths=w,
                                                                    projection=p, operators=o, thermal=th)
-            self.blocks.append(Block("displacement", len(tensors), par, design, orbits, active, "tensor", tensors))
+            block = Block("displacement", len(tensors), par, design, orbits, active, "tensor", tensors, rows=rows_t)
+            block.raw = (block.rows, block.fixed, par)
+            if units is not None:
+                block.fast_design = lambda h, w, p, o: displacement_design_matrix(
+                    h, orbits, tensors, active, st, widths=w, projection=p, operators=o, thermal=th, units=units)
+            self.blocks.append(self._collapsed(block))
+            if th and s.self_term:
+                self.blocks.append(self._self_term(orbits, active, clusters))
+
+    def _collapsed(self, block):
+        """A vector or tensor block with coefficients on shared pair vectors collapsed (see ``collapse``)."""
+        if not self.spec.collapse or not block.n:
+            return block
+        groups, rows = field_groups(block.fields, block.orbits, block.sites)
+        if rows.shape[0] >= block.n and np.all(np.bincount(np.unique(groups, return_inverse=True)[1].ravel()) == 1):
+            return block
+        block.groups, block.collapse = groups, rows
+        block.parameterization = block.finish(block.parameterization)
+        return block
+
+    def _self_term(self, orbits, sites, clusters):
+        """
+        Fixed single-site thermal diffuse scattering of the active sites.
+
+        For an atom with itself and for two atoms of one rigid unit the pair
+        term is :math:`b_i b_j\\langle n\\rangle\\langle e^{i\\mathbf{Q}\\cdot
+        (\\mathbf{u}_i - \\mathbf{u}_j)}\\rangle` minus the average structure;
+        beyond the occupancy part :math:`c(1-c)e^{-W_i-W_j}` (the fixed
+        occupancy orbits) this leaves :math:`c(1 - e^{-W_i-W_j})`, the
+        difference of the occupancy columns without and with Debye-Waller
+        factors.
+        """
+        owner = np.empty(len(sites), int)
+        rel = np.zeros((len(sites), 3), int)
+        unit = np.zeros(len(sites), bool)
+        for k, cluster in enumerate(clusters):
+            owner[cluster.members] = k
+            rel[cluster.members] = cluster.offsets
+            unit[cluster.members] = cluster.kind == "co-occupied"
+        reps = orbits.representatives()
+        i, j, R = orbits.i[reps], orbits.j[reps], orbits.R[reps]
+        same = (owner[i] == owner[j]) & np.all(R == rel[j] - rel[i], axis=1)
+        chosen = np.flatnonzero(same & ((i == j) & np.all(R == 0, axis=1) | unit[i]))
+        mask = np.isin(orbits.orbit, chosen)
+        index = np.full(orbits.n_orbits, -1)
+        index[chosen] = np.arange(len(chosen))
+        sub = PairOrbits(orbits.i[mask], orbits.j[mask], orbits.R[mask], orbits.d[mask], index[orbits.orbit[mask]],
+                         orbits.distance[chosen])
+        value = sites.occupancy[i[chosen]].astype(float)
+        st = self.structure
+
+        def design(h, w, p, o):
+            bare = design_matrix(h, sub, sites, st, widths=w, projection=p, operators=o, thermal=False)
+            return bare - design_matrix(h, sub, sites, st, widths=w, projection=p, operators=o, thermal=True)
+
+        fixed = (np.arange(len(chosen)), value)
+        par = parameterize(len(chosen), fixed, None)
+        self.info.update(self_term_pairs=len(chosen))
+        return Block("thermal diffuse", len(chosen), par, design, sub, sites, "orbit", columns=np.arange(len(chosen)),
+                     fixed=fixed, report=False)
 
     def _magnetic(self):
         s, st = self.spec, self.structure
@@ -313,6 +471,7 @@ class PairModel:
 
             block = Block("spin", len(cols), par, design, orbits, msites, "orbit", columns=cols,
                           fixed=fixed, rows=ties, amplitude=amplitude)
+            block.raw = (block.rows, block.fixed, par)
             if s.collapse:
                 reps = orbits.representatives()[cols]
                 a0 = amplitude(np.zeros(1))[0][0]  # moments p mu at Q = 0
@@ -344,9 +503,39 @@ class PairModel:
     def n_free(self):
         return sum(b.parameterization.n_free for b in self.blocks)
 
-    def design(self, h, widths=None, projection=None):
-        """Concatenated design columns of all channels at ``h``."""
-        return np.hstack([b.design(h, widths, projection, self.operators) for b in self.blocks])
+    def design(self, h, widths=None, projection=None, factored=False):
+        """
+        Concatenated design columns of all channels at ``h``.
+
+        ``factored`` sums rigid units through their structure factors
+        (``ModelSpec.factor_units``): faster, but the columns are then
+        valid only for coefficients satisfying the constraints.
+        """
+        return np.hstack([(b.fast_design if factored and b.fast_design is not None else b.design)(
+            h, widths, projection, self.operators) for b in self.blocks])
+
+    def _check_factored(self, h, T, widths=None, projection=None, tol=1e-9):
+        """
+        Agreement of the factored and atom-pair designs on the parameter columns ``A @ T``.
+
+        Returns ``(ok, bin_error, used)``: exact agreement without bin
+        factors, the largest relative difference with them (the bin factor
+        at the unit-centre vector), and the factored columns some pair
+        writes into (the others, orbits summed into the centre orbit of
+        their unit pair, are zero on every row).
+        """
+        exact = self.design(h, None, projection) @ T
+        fast = self.design(h, None, projection, factored=True)
+        used = np.any(fast != 0, axis=0)
+        fast = fast @ T
+        scale = max(np.abs(exact).max(), 1e-300)
+        ok = bool(np.abs(fast - exact).max() <= tol * scale)
+        bin_error = 0.0
+        if ok and widths is not None:
+            exact = self.design(h, widths, projection) @ T
+            fast = self.design(h, widths, projection, factored=True) @ T
+            bin_error = float(np.abs(fast - exact).max() / max(np.abs(exact).max(), 1e-300))
+        return ok, bin_error, used
 
     def background(self, obs, kind="radial", spacing=0.5, degree=1):
         """Background basis ``B(h)`` over the observed |Q| range."""
@@ -363,17 +552,73 @@ class PairModel:
             return None
         raise ValueError(f"unknown background {kind!r}")
 
+    @staticmethod
+    def _accept_ties(block, raw, par, rows, tol=1e-8):
+        r"""
+        Add the tie rows, in order, that each remove one free direction and keep every refinable orbit.
+
+        A tie conflicting with existing ones (e.g. ``c_a = c_c`` by symmetry
+        but ``rho != 1``) would force orbits to zero and is rejected; a row
+        removing no direction is skipped.
+
+        The collapsed parameterization is :math:`N = N_\mathrm{raw} V`,
+        :math:`V` an orthonormal basis of the row space of
+        :math:`M N_\mathrm{raw}` (``Block.finish``). A tie
+        :math:`\mathbf{r}\cdot\mathbf{c} = 0`, i.e.
+        :math:`\mathbf{v} = \mathbf{r} N_\mathrm{raw}` on the raw
+        parameters, lowers the collapsed dimension by one exactly when
+        :math:`\mathbf{v}` lies in that row space, and the tied collapse
+        is then the current one intersected with the tie. With both bases
+        orthonormal, :math:`\mathbf{v}` lies in that row space exactly when
+        :math:`N_\mathrm{raw}\mathbf{v}` lies in the span of :math:`N`, so
+        each candidate costs one projection instead of a new collapse; the
+        result is collapsed once at the end, as tying one row at a time.
+        """
+        free = np.linalg.norm(par.N, axis=1) > 1e-8
+        N_raw = raw.N
+        span = par.N
+        orthonormal = lambda X: np.allclose(X.T @ X, np.eye(X.shape[1]), atol=1e-8)
+        if not (orthonormal(span) and orthonormal(N_raw)):
+            span = np.linalg.qr(span)[0]  # orthonormal columns in the raw space (the test below needs both)
+            N_raw = np.linalg.qr(N_raw)[0]
+            raw = Parameterization(raw.c0, N_raw, raw.residual)
+        accepted = False
+        for row in rows:
+            nz = np.flatnonzero(row)
+            v = row[nz] @ N_raw[nz]
+            nv = np.linalg.norm(v)
+            if nv <= 1e-10 * np.linalg.norm(row[nz]):
+                continue  # the raw parameters already satisfy the tie
+            # v (raw-parameter coordinates) lies in the row space of the collapse iff N_raw v lies in span(par.N)
+            w = N_raw @ (v / nv)
+            if np.linalg.norm(w - span @ (span.T @ w)) > tol:
+                continue  # the collapsed dimension would not drop by one
+            rN = row[nz] @ span[nz]
+            if np.linalg.norm(rN) <= 1e-10 * np.linalg.norm(row[nz]):
+                continue
+            trial = _complement(span, rN)
+            if np.any(np.linalg.norm(trial[free], axis=1) <= 1e-8):
+                continue  # the tie would force a refinable orbit to zero
+            raw = _add_row(raw, row)
+            N_raw, span, accepted = raw.N, trial, True
+        return (raw, block.finish(raw)) if accepted else (raw, par)
+
     def identifiability_ties(self, neq, tol=1e-6):
         """
         Parameterizations with orbits of indistinguishable columns tied.
 
-        Two orbit columns of one channel whose weighted correlation over
-        the observations exceeds ``1 - tol`` in magnitude cannot be
-        separated by the data (e.g. orbits at the same distance whose pair
-        vectors differ only slightly). With :math:`A_j \approx \rho A_i`
+        Two columns of one channel whose weighted correlation over the
+        observations exceeds ``1 - tol`` in magnitude cannot be separated
+        by the data (e.g. orbits at the same distance whose pair vectors
+        differ only slightly, or vector and tensor coefficients of
+        different site pairs on one lattice translation with equal
+        Debye-Waller factors). With :math:`A_j \approx \rho A_i`
         only :math:`c_i + \rho c_j` is determined; the least-norm
         completion :math:`c_j = \rho c_i` is imposed (equal values for
         identical columns).
+
+        ``neq`` is the normal equations of all columns, or a sequence of
+        the Gram matrices of each block's columns (only these are compared).
 
         Returns
         -------
@@ -381,43 +626,57 @@ class PairModel:
         n_ties : int
         """
         out, n_ties, start = [], 0, 0
-        d = np.sqrt(np.maximum(np.diag(neq.G), 1e-300))
-        for b in self.blocks:
-            sl = slice(start, start + b.n)
-            start += b.n
-            if b.kind != "orbit" or tol <= 0:
+        if isinstance(neq, NormalEquations):
+            grams = []
+            for b in self.blocks:
+                grams.append(neq.G[start : start + b.n, start : start + b.n])
+                start += b.n
+        else:
+            grams = list(neq)
+        for b, G in zip(self.blocks, grams):
+            if tol <= 0:
                 out.append(b.parameterization)
                 continue
-            G = neq.G[sl, sl]
-            C = G / np.outer(d[sl], d[sl])
             fixed = set() if b.fixed is None else set(np.asarray(b.fixed[0]).tolist())
-            i, j = np.nonzero(np.triu(np.abs(C) > 1 - tol, 1))
-            order = np.argsort(-np.abs(C[i, j]), kind="stable")
-            base = [] if b.rows is None or not len(b.rows) else list(b.rows)
+            i, j, corr = _collinear(G, tol)
+            order = np.argsort(-np.abs(corr), kind="stable")
             par = b.parameterization
-            raw = parameterize(b.n, b.fixed, np.array(base)) if len(i) else None  # before any collapse
+            if b.groups is None:
+                # ties restrict the block's own parameterization (rigid-unit rows, fixed or affine parts kept)
+                raw = par if len(i) else None
+            else:  # collapsed orbit channel: tie before the collapse, then collapse again
+                raw = b.uncollapsed() if len(i) else None
+            rows = []
             for a, c in zip(i[order], j[order]):
                 if a in fixed or c in fixed:
                     continue
                 row = np.zeros(b.n)
                 row[c], row[a] = 1, -G[a, c] / G[a, a]  # c_c = rho c_a with A_c ~ rho A_a
-                trial_raw = _add_row(raw, row)
-                if trial_raw is None:
-                    continue
-                trial = b.finish(trial_raw)
-                # accept only a tie that removes one free direction and leaves every
-                # refinable orbit refinable: a tie conflicting with existing ones (e.g.
-                # c_a = c_c by symmetry but rho != 1) would force the orbits to zero
-                free = np.linalg.norm(par.N, axis=1) > 1e-8
-                if trial.n_free != par.n_free - 1 or np.any(np.linalg.norm(trial.N[free], axis=1) <= 1e-8):
-                    continue
-                raw, par = trial_raw, trial
+                rows.append(row)
+            if rows:
+                raw, par = self._accept_ties(b, raw, par, rows)
             n_ties += b.parameterization.n_free - par.n_free
             out.append(par)
         return out, n_ties
 
+    def _block_grams(self, h, sigma, widths, projection, budget=2e7):
+        """Weighted Gram matrices of each block's raw columns (no cross terms), in row tiles of ``budget`` entries."""
+        grams = [np.zeros((b.n, b.n)) for b in self.blocks]
+        n = sum(b.n for b in self.blocks)
+        tile = max(64, int(budget // max(n, 1)))
+        for start in range(0, len(h), tile):
+            sl = slice(start, start + tile)
+            A = self.design(h[sl], widths, projection)
+            w = 1.0 / np.asarray(sigma[sl], float) ** 2
+            at = 0
+            for b, G in zip(self.blocks, grams):
+                Ab = A[:, at : at + b.n]
+                G += Ab.T @ (Ab * w[:, None])
+                at += b.n
+        return grams
+
     def fit(self, obs, background="radial", spacing=0.5, degree=1, ridge=0.0, tile=20000, progress=None,
-            collinear=1e-6):
+            collinear=1e-6, pilot=50000, seed=0, stage=None):
         """
         Refine all channels against observations.
 
@@ -440,6 +699,23 @@ class PairModel:
         collinear : float
             Tie orbits whose columns correlate above ``1 - collinear``
             (:meth:`identifiability_ties`); zero to disable.
+        pilot : int or None
+            Training rows on which the column correlations of all orbit
+            coefficients are found for the ties. With more training rows
+            than this, the full pass then accumulates the normal equations
+            of the free parameters only (:func:`parameter_transform`),
+            :math:`O(k_\\mathrm{free}^2)` instead of
+            :math:`O(n_\\mathrm{coefficients}^2)` per row: rigid units and
+            symmetry ties make the free parameters several times fewer.
+            Exactly identical columns stay identical on any subset, so only
+            borderline correlations can tie differently. ``None`` finds the
+            ties on all training rows. Zero skips the ties.
+        seed : int
+            Random choice of the pilot rows.
+        stage : callable, optional
+            ``stage(message)`` as each step starts (pilot pass, ties,
+            factored-unit check, main pass); ``progress`` covers the main
+            pass only.
 
         Returns
         -------
@@ -456,13 +732,51 @@ class PairModel:
             if progress is not None:
                 design.done += len(h)
                 progress(design.done / len(obs))
-            return self.design(h, obs.widths, obs.projection)
+            return self.design(h, obs.widths, obs.projection, factored=design.factored)
 
         design.done = 0
-        train, test = accumulate(design, obs.h, obs.y, obs.sigma, B, split=obs.held, tile=tile)
-        parts, n_ties = self.identifiability_ties(train, collinear)
-        par = stack_parameterizations(*parts)
-        refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True)
+        design.factored = False
+        say = stage if stage is not None else (lambda message: None)
+        held = np.zeros(len(obs), bool) if obs.held is None else np.asarray(obs.held, bool)
+        rows = np.flatnonzero(~held)
+        if pilot is None or len(rows) <= pilot:
+            # one pass: equations of all orbit coefficients
+            train, test = accumulate(design, obs.h, obs.y, obs.sigma, B, split=obs.held, tile=tile)
+            parts, n_ties = self.identifiability_ties(train, collinear)
+            par = stack_parameterizations(*parts)
+            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True)
+        else:
+            if collinear > 0 and pilot > 0:
+                say(f"Column correlations on {pilot} pilot rows.")
+                pick = np.sort(np.random.default_rng(seed).choice(rows, pilot, replace=False))
+                grams = self._block_grams(obs.h[pick], obs.sigma[pick], obs.widths, obs.projection)
+                say("Tying indistinguishable orbits.")
+                parts, n_ties = self.identifiability_ties(grams, collinear)
+            else:
+                parts, n_ties = [b.parameterization for b in self.blocks], 0
+            par = stack_parameterizations(*parts)
+            T = parameter_transform(par)
+            if any(b.fast_design is not None for b in self.blocks):
+                say("Checking the factored rigid units.")
+                check = rows[np.random.default_rng(seed + 1).choice(len(rows), min(256, len(rows)), replace=False)]
+                ok, bin_error, used = self._check_factored(obs.h[check], T, obs.widths, obs.projection)
+                self.info.update(factored_units=ok, factored_bin_error=bin_error)
+                if not ok:
+                    import warnings
+
+                    warnings.warn("factored rigid units disagree with the atom-pair sums; using the atom pairs")
+                design.factored = ok
+                if ok:  # columns no pair writes into drop out before the projection
+                    self.info.update(design_columns=int(used.sum()))
+                    T = T[used]
+            pruned = (lambda h: design(h)[:, used]) if design.factored else design
+            if np.count_nonzero(T) < 0.2 * T.size:  # block-sparse constraints: A @ T costs nnz(T) per row
+                from scipy.sparse import csc_matrix
+
+                T = csc_matrix(T)
+            say("Accumulating normal equations.")
+            train, test = accumulate(pruned, obs.h, obs.y, obs.sigma, B, split=obs.held, tile=tile, transform=T)
+            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True, projected=True)
         offsets = list(np.cumsum([0] + [b.n for b in self.blocks])[:-1])
         n_test = test.n_obs if test is not None else 0
         return FitResult(refinement, refinement.chi2 / max(1, train.n_obs),
@@ -475,12 +789,93 @@ class PairModel:
         B = result.background(h) if result.background is not None else None
         return result.refinement.predict(A, B)
 
+    def realizability(self, result, tables=None):
+        r"""
+        Occupancy correlation coefficients outside :math:`[-1, 1]`.
+
+        :math:`\alpha_{ij} = \langle\delta_i\delta_j\rangle /
+        \sqrt{c_i(1-c_i)\,c_j(1-c_j)}` must lie in :math:`[-1, 1]` for any
+        arrangement of occupancies; values beyond it mean the refined
+        correlations are compensating for something the model lacks (or the
+        scale is wrong, e.g. set by a fixed term the data disagree with).
+
+        Returns
+        -------
+        report : dict or None
+            ``pairs`` (distinct pairs), ``over`` (with :math:`|\alpha| > 1`),
+            ``max`` (largest :math:`|\alpha|`); None without an occupancy
+            channel.
+        """
+        tables = self.tables(result) if tables is None else tables
+        table = tables.get("occupancy")
+        block = next((b for b in self.blocks if b.name == "occupancy"), None)
+        if table is None or block is None:
+            return None
+        c = np.asarray(block.sites.occupancy, float)
+        v = c * (1 - c)
+        scale = np.sqrt(v[table.sites[:, 0]] * v[table.sites[:, 1]])
+        off = (table.distance > 1e-8) & (scale > 0)
+        alpha = np.abs(table.value[off] / scale[off])
+        return dict(pairs=int(off.sum()), over=int(np.sum(alpha > 1 + 1e-9)),
+                    max=float(alpha.max()) if alpha.size else 0.0)
+
+    def _pair_means(self, block, value, error, decimals=6):
+        """
+        b-weighted means over the site pairs of an unresolved group on each pair vector.
+
+        Only these means are determined (``field_groups``); they replace the
+        members' values, which are an arbitrary least-norm split.
+        """
+        o, sites = block.orbits, block.sites
+        unresolved_coef = self._unresolved_groups(block)
+        k_group = {}
+        for k, orb in enumerate(block.fields.orbit):
+            k_group.setdefault(int(orb), (block.groups[k], unresolved_coef[k]))
+        g = np.full(len(o), -1)
+        for p, orb in enumerate(o.orbit):
+            label, unresolved = k_group.get(int(orb), (-1, False))
+            if unresolved:
+                g[p] = label
+        on = g >= 0
+        if not on.any():
+            return value, error
+        d = np.round(o.d, decimals) + 0.0
+        key = np.column_stack([g[on], d[on]])
+        _, inv = np.unique(key, axis=0, return_inverse=True)
+        inv = inv.ravel()
+        w = sites.b[o.i[on]] * sites.b[o.j[on]]
+        sw = np.bincount(inv, w)
+        value, error = value.copy(), error.copy()
+        value[on] = (np.bincount(inv, w * value[on]) / sw)[inv]
+        error[on] = (np.bincount(inv, np.abs(w) * error[on]) / np.bincount(inv, np.abs(w)))[inv]
+        return value, error
+
+    @staticmethod
+    def _unresolved_groups(block):
+        """Columns of vector groups with more than one free direction before the collapse."""
+        N = block.uncollapsed().N
+        out = np.zeros(block.n, bool)
+        for g in np.unique(block.groups):
+            members = np.flatnonzero(block.groups == g)
+            if len(members) < 2:
+                continue
+            if block.collapse is None:  # orbit channel: one weighted sum per group
+                determined = 1
+            else:  # vector/tensor channel: the group's weighted total fields
+                M = block.collapse[:, members]
+                M = M[np.flatnonzero(M.getnnz(axis=1))].toarray() if hasattr(M, "getnnz") else M[np.any(M != 0, axis=1)]
+                determined = np.linalg.matrix_rank(M @ N[members], tol=1e-8)
+            if np.linalg.matrix_rank(N[members], tol=1e-8) > determined:
+                out[members] = True
+        return out
+
     def tables(self, result, names=None):
         """
         Refined correlations as pair tables, one per channel.
 
         Orbit channels give the orbit coefficient of every pair (the
-        weighted mean of its vector group when collapsed); vector
+        weighted mean of its vector group when the group is collapsed
+        and its members are not fixed individually by the constraints); vector
         and tensor channels give, per pair, the projection of the vector
         on the bond (size effect, A) or the tensor trace (A^2, or
         :math:`\\langle\\hat{\\mathbf{S}}_i\\cdot\\hat{\\mathbf{S}}_j\\rangle`).
@@ -488,6 +883,8 @@ class PairModel:
 
         out = {}
         for block, start in zip(self.blocks, result.offsets):
+            if not block.report:
+                continue
             c = result.refinement.c[start : start + block.n]
             e = result.refinement.esd[start : start + block.n]
             o = block.orbits
@@ -497,7 +894,12 @@ class PairModel:
                 if block.groups is not None:
                     cov = result.refinement.cov
                     cov = None if cov is None else cov[start : start + block.n, start : start + block.n]
-                    c, e = group_means(block.groups, block.weights, c, e, cov)
+                    gc, ge = group_means(block.groups, block.weights, c, e, cov)
+                    # the weighted mean only where the group is unresolved; members the constraints
+                    # tie to one free direction (e.g. the species pairs of a mixed site, linked by
+                    # its sum rule, with opposite signs) are determined individually
+                    unresolved = self._unresolved_groups(block)
+                    c, e = np.where(unresolved, gc, c), np.where(unresolved, ge, e)
                 cc = np.zeros(o.n_orbits)
                 ee = np.zeros(o.n_orbits)
                 cc[block.columns], ee[block.columns] = c, e
@@ -517,6 +919,8 @@ class PairModel:
                     proj = np.trace(value, axis1=2, axis2=3)
                 per_pair = np.sum(coef * proj, axis=1)
                 per_err = np.sqrt(np.sum(var * proj**2, axis=1))
+                if block.groups is not None:
+                    per_pair, per_err = self._pair_means(block, per_pair, per_err)
                 table = to_correlations(o, block.sites, self.structure, np.zeros(o.n_orbits), None, quantity, names)
                 table.value, table.error = per_pair, per_err
                 keep = np.any(used, axis=1)

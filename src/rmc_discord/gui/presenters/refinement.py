@@ -42,9 +42,19 @@ class RefinementPresenter(BasePresenter):
         self.view.draw_records(self.model.records)
         self.view.set_fit_info(f"Train χ² {record['chi2_train']:.4g} on {record['n_train']:,}, held-out χ² "
                                f"{record['chi2_test']:.4g} on {record['n_test']:,} observations; rank {record['free']}"
-                               + (f"; {record['ties']} indistinguishable orbits tied." if record["ties"] else "."))
+                               + (f"; {record['ties']} indistinguishable orbits tied." if record["ties"] else ".")
+                               + self._realizability_note(record.get("realizability")))
         self.update_comparison()
         self.update_complete(f"Refined in {record['seconds']:.1f} s.")
+
+    @staticmethod
+    def _realizability_note(report):
+        """A warning when occupancy correlation coefficients leave [-1, 1]."""
+        if not report or not report["over"]:
+            return ""
+        return (f"\nWarning: {report['over']:,} of {report['pairs']:,} occupancy pairs have |α| > 1 (largest "
+                f"{report['max']:.2f}), which no arrangement allows: the correlations are compensating (check the "
+                f"scale, e.g. Fixed TDS, and the channels).")
 
     def update_comparison(self, *args):
         params = self.view.get_compare()

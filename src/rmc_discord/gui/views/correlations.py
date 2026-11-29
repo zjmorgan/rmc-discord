@@ -2,6 +2,7 @@
 
 import numpy as np
 import pyvista as pv
+from matplotlib.transforms import Affine2D
 from qtpy.QtCore import Qt
 from qtpy.QtGui import QDoubleValidator, QIntValidator
 from qtpy.QtWidgets import (
@@ -81,14 +82,14 @@ class CorrelationsView(BaseView):
         self.pair_combo.addItem("All pairs")
         self.r_min_line = short(_line("0"), 60)
         self.r_max_line = short(_line("20"), 60)
-        self.save_button = QPushButton("HDF5", self)
-        self.save_button.setToolTip("Save the correlation table (HDF5).")
-        set_icon(self.save_button, "floppy-disk")
+        self.hdf5_button = QPushButton("HDF5", self)
+        self.hdf5_button.setToolTip("Save the correlation table (HDF5).")
+        set_icon(self.hdf5_button, "floppy-disk")
         self.csv_button = QPushButton("CSV", self)
         self.csv_button.setToolTip("Write the shells (CSV).")
         set_icon(self.csv_button, "file-csv")
         export = QHBoxLayout()
-        export.addWidget(self.save_button)
+        export.addWidget(self.hdf5_button)
         export.addWidget(self.csv_button)
         rows.addLayout(row(QLabel("Pairs:"), self.pair_combo, QLabel("r from"), self.r_min_line, QLabel("to"),
                            self.r_max_line, QLabel("Å")))
@@ -172,7 +173,7 @@ class CorrelationsView(BaseView):
             line.editingFinished.connect(f)
 
     def connect_save(self, f):
-        self.save_button.clicked.connect(f)
+        self.hdf5_button.clicked.connect(f)
 
     def connect_csv(self, f):
         self.csv_button.clicked.connect(f)
@@ -237,33 +238,52 @@ class CorrelationsView(BaseView):
                 self.shell_table.setItem(i, c, item)
 
     def draw_slice(self, plane, label, size):
+        """
+        Pair vectors on a plane in lattice units along its two in-plane
+        directions, sheared and stretched to the true metric like the
+        reciprocal-space maps: [u1] to the right, [u2] up.
+        """
         fig = self.slice_plot.fig
         fig.clear()
         ax = fig.add_subplot(111)
         if plane is None:
             self.slice_plot.draw()
             return
-        x, y, v = plane["x"], plane["y"], plane["value"]
+        s, t, v = plane["s"], plane["t"], plane["value"]
+        skew, aspect = plane["skew"], plane["aspect"]
+        T = Affine2D(np.array([[1.0, skew, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])) + ax.transData
         m = float(np.max(np.abs(v))) if len(v) else 1.0
         m = m or 1.0
-        sc = ax.scatter(x, y, c=v, s=size, cmap="bwr", vmin=-m, vmax=m, edgecolors="0.3", linewidths=0.3,
-                        zorder=2)
+        # a square window in lattice units, whole cells, at least one
+        n = int(np.ceil(max(np.max(np.abs(np.r_[s, t])) if len(s) else 1.0, 1.0) + 0.25))
+        for k in range(-n, n + 1):  # lattice lines
+            ax.plot([k, k], [-n, n], color="0.88", lw=0.6, zorder=0, transform=T)
+            ax.plot([-n, n], [k, k], color="0.88", lw=0.6, zorder=0, transform=T)
+        sc = ax.scatter(s, t, c=v, s=size, cmap="bwr", vmin=-m, vmax=m, edgecolors="0.3", linewidths=0.3,
+                        zorder=2, transform=T)
         fig.colorbar(sc, ax=ax, label=label)
-        ax.plot([0], [0], "k+", ms=8, zorder=3)
-        extent = max(np.max(np.abs(np.r_[x, y])) if len(x) else 1.0, 1.0)
-        axes = np.asarray(plane["axes"], float)
-        axes = axes * min(1.0, 0.8 * extent / np.linalg.norm(axes, axis=1).max())  # directions only, inside the view
-        for u, (ax_x, ax_y) in zip(plane["directions"], axes):
-            ax.annotate("", xy=(ax_x, ax_y), xytext=(0, 0), arrowprops=dict(arrowstyle="->", color="0.2", lw=1),
-                        zorder=1)
-            ax.text(ax_x, ax_y, " " + _miller(u, "[]"), fontsize=9, color="0.2")
-        ax.set_xlim(-1.08 * extent, 1.08 * extent)
-        ax.set_ylim(-1.08 * extent, 1.08 * extent)
-        ax.set_aspect("equal")
-        ax.grid(True, color="0.9", zorder=0)
-        u1 = plane["directions"][0]
-        ax.set_xlabel(f"along {_miller(u1, '[]')} (Å)")
-        ax.set_ylabel("perpendicular, in plane (Å)")
+        ax.plot([0], [0], "k+", ms=8, zorder=3, transform=T)
+        u1, u2 = plane["directions"]
+        for (x, y), u in (((1, 0), u1), ((0, 1), u2)):
+            ax.annotate("", xy=(x, y), xytext=(0, 0), xycoords=T, textcoords=T,
+                        arrowprops=dict(arrowstyle="->", color="0.2", lw=1.2), zorder=4)
+            ax.text(x, y, " " + _miller(u, "[]"), fontsize=9, color="0.2", transform=T, zorder=4,
+                    ha="left" if x else "center", va="center" if x else "bottom")
+        corners = np.array([[-n, -n], [-n, n], [n, -n], [n, n]], float)
+        xs = corners[:, 0] + skew * corners[:, 1]
+        ax.set_xlim(xs.min(), xs.max())
+        ax.set_ylim(-n, n)
+        ax.set_aspect(aspect)
+        # sheared axes: matplotlib ticks would be right only along t = 0, so label the lattice lines instead
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for k in range(-n, n + 1):
+            ax.text(k, -n, f"{k}\n", fontsize=8, color="0.4", transform=T, ha="center", va="top")
+            ax.text(-n, k, f"{k}  ", fontsize=8, color="0.4", transform=T, ha="right", va="center")
+        for side in ax.spines.values():
+            side.set_visible(False)
+        ax.set_xlabel(f"{_miller(u1, '[]')} (l.u.)")
+        ax.set_ylabel(f"{_miller(u2, '[]')} (l.u.)")
         d = plane["d"]
         ax.set_title(f"{_miller(plane['hkl'].astype(int))}$\\cdot$[uvw] = {d:g}   ({len(v)} vectors)", fontsize=10)
         self.slice_plot.draw()

@@ -39,22 +39,26 @@ class RefinementModel(BaseModel):
         if model is None or obs is None:
             raise ValueError("build the model and sample the data first")
         t = time.time()
-        if progress:
-            progress("Accumulating normal equations.", 5)
+        steps = {"Column": 5, "Tying": 10, "Checking": 13, "Accumulating": 15}
+
+        def stage(message):
+            if progress:
+                progress(message, steps.get(message.split()[0], 5))
 
         def report(fraction):
             if progress:
-                progress(f"Design columns: {100 * fraction:.0f}% of the observations.", int(5 + 85 * fraction))
+                progress(f"Design columns: {100 * fraction:.0f}% of the observations.", int(15 + 75 * fraction))
 
+        stage("Preparing the refinement.")
         fit = model.fit(obs, background=settings.background, spacing=settings.knot_spacing,
-                        degree=settings.degree, ridge=settings.ridge, progress=report)
+                        degree=settings.degree, ridge=settings.ridge, progress=report, stage=stage)
         if progress:
             progress("Tabulating correlations.", 95)
         tables = model.tables(fit, display_names(self.session.crystal))
-        record = dict(channels=", ".join(b.name for b in model.blocks), r_max=model.spec.r_max,
+        record = dict(channels=", ".join(b.name for b in model.blocks if b.report), r_max=model.spec.r_max,
                       free=fit.refinement.rank, chi2_train=fit.chi2_train, chi2_test=fit.chi2_test,
                       n_train=fit.n_train, n_test=fit.n_test, seconds=time.time() - t,
-                      scale=fit.refinement.scale, ties=fit.ties)
+                      scale=fit.refinement.scale, ties=fit.ties, realizability=model.realizability(fit, tables))
         if progress:
             progress("Refined!", 100)
         return fit, tables, record

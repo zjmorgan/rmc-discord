@@ -23,6 +23,7 @@ from qtpy.QtWidgets import (
 from rmc_discord.gui.models.refinement import Settings
 from rmc_discord.gui.views.base_view import BaseView, row, set_icon, short
 from rmc_discord.gui.views.plots import CMAPS, LIMITS, PlotWidget, color_limits, metric_mesh, norm
+from rmc_discord.pairs.workflow import range_label
 
 BACKGROUNDS = {"Radial (|Q| hat functions)": "radial", "Polynomial in |Q|²": "polynomial", "None": None}
 RECORD_COLUMNS = ["Fit", "Channels", "r max (Å)", "Rank", "χ² train", "χ² held-out", "Scale", "Time (s)"]
@@ -171,9 +172,9 @@ class RefinementView(BaseView):
             mesh, _ = metric_mesh(ax, image, ea, eb, *out["transform"], cmap=cm, norm=nm, rasterized=True)
             fig.colorbar(mesh, ax=ax, shrink=0.7, location="bottom")
             ax.set_title(name, fontsize=10)
-            ax.set_xlabel(names[0])
+            ax.set_xlabel(f"{names[0]} (r.l.u.)")
             if k == 0:
-                ax.set_ylabel(names[1])
+                ax.set_ylabel(f"{names[1]} (r.l.u.)")
         fig.suptitle(title, fontsize=10)
         self.compare_plot.draw()
 
@@ -229,8 +230,8 @@ class RefinementView(BaseView):
 
         self.record_table.setRowCount(len(records))
         for i, r in enumerate(records):
-            values = [str(i + 1), r["channels"], f"{r['r_max']:g}", str(r["free"]), f"{r['chi2_train']:.4g}",
-                      f"{r['chi2_test']:.4g}", f"{r['scale']:.4g}", f"{r['seconds']:.1f}"]
+            values = [str(i + 1), r["channels"], range_label(r["r_max"])[:-2], str(r["free"]),
+                      f"{r['chi2_train']:.4g}", f"{r['chi2_test']:.4g}", f"{r['scale']:.4g}", f"{r['seconds']:.1f}"]
             for c, v in enumerate(values):
                 item = QTableWidgetItem(v)
                 item.setTextAlignment(Qt.AlignCenter)

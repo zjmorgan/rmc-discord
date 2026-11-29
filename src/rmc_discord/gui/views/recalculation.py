@@ -43,11 +43,13 @@ class RecalculationView(BaseView):
                            QLabel("at"), self.slice_line))
         self.q_min_line = short(_line("0", 0, 100), 60)
         self.q_max_line = short(_line("100", 0, 100), 60)
-        self.bragg_line = short(_line("0.12", 0, 0.5), 60)
+        self.bragg_line = short(_line("0.15", 0, 10), 60)
+        self.bragg_line.setToolTip("Exclusion radius around allowed Bragg peaks (as on the Data tab; set from the "
+                                   "sampled data after a fit).")
         self.recalc_button = QPushButton("Recalculate", self)
         set_icon(self.recalc_button, "wave-square")
         rows.addLayout(row(QLabel("|Q| from"), self.q_min_line, QLabel("to"), self.q_max_line, QLabel("Å⁻¹"),
-                           QLabel("   Bragg exclusion:"), self.bragg_line, QLabel("r.l.u."), end=self.recalc_button))
+                           QLabel("   Bragg radius:"), self.bragg_line, QLabel("Å⁻¹"), end=self.recalc_button))
         self.info = QLabel("")
         self.info.setWordWrap(True)
         rows.addWidget(self.info)
@@ -73,9 +75,13 @@ class RecalculationView(BaseView):
         for combo in (self.scale_combo, self.clim_combo, self.cbar_combo):
             combo.currentIndexChanged.connect(f)
 
+    def connect_quantity(self, f):
+        self.quantity_combo.currentIndexChanged.connect(f)
+
     def set_quantities(self, channels):
         """Full model, background, and each refined channel."""
         current = self.quantity_combo.currentData()
+        self.quantity_combo.blockSignals(True)
         self.quantity_combo.clear()
         for name, key in COMPONENTS.items():
             if key in ("model", "background") or key in channels:
@@ -83,6 +89,7 @@ class RecalculationView(BaseView):
         keys = [self.quantity_combo.itemData(i) for i in range(self.quantity_combo.count())]
         if current in keys:
             self.quantity_combo.setCurrentIndex(keys.index(current))
+        self.quantity_combo.blockSignals(False)
 
     def get_parameters(self):
         lines = (self.slice_line, self.bragg_line, self.q_min_line, self.q_max_line)
@@ -96,6 +103,10 @@ class RecalculationView(BaseView):
         """Default to the |Q| range the model was refined on."""
         self.q_min_line.setText(f"{q_min:g}")
         self.q_max_line.setText(f"{min(q_max, 100.0):g}")
+
+    def set_bragg_radius(self, radius):
+        """Default to the Bragg radius the observations were sampled with."""
+        self.bragg_line.setText(f"{radius:g}")
 
     def set_result_info(self, text):
         self.info.setText(text)
@@ -116,9 +127,9 @@ class RecalculationView(BaseView):
             ax = fig.add_subplot(1, 2, i + 1, sharex=axes[0] if axes else None, sharey=axes[0] if axes else None)
             mesh, _ = metric_mesh(ax, res[key], *res["edges"], skew, aspect, cmap=cmap, norm=nrm, rasterized=True)
             ax.set_title(f"{title}, {names[res['normal']]} = {round(res['value'], 6) + 0.0:.3g}")
-            ax.set_xlabel(names[res["axes"][0]])
+            ax.set_xlabel(f"{names[res['axes'][0]]} (r.l.u.)")
             if i == 0:
-                ax.set_ylabel(names[res["axes"][1]])
+                ax.set_ylabel(f"{names[res['axes'][1]]} (r.l.u.)")
             axes.append(ax)
         fig.colorbar(mesh, ax=axes, shrink=0.7)
         self.plot.draw()

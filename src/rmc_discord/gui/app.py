@@ -41,12 +41,14 @@ from qtpy.QtGui import QIcon
 from qtpy.QtWidgets import (
     QAction,
     QApplication,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QScrollArea,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -111,7 +113,13 @@ class MainWindow(QMainWindow):
 
         self.stack = QStackedWidget()
         for view in self.views:
-            self.stack.addWidget(view)
+            # a scroll area keeps a wide page (long labels, many controls) from forcing the window wider
+            # than the screen, which is a fatal protocol error on Wayland when maximized
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setWidget(view)
+            self.stack.addWidget(scroll)
         for name in self.STEPS[len(self.views):]:
             self.stack.addWidget(Placeholder(f"{name}: in progress", self))
 

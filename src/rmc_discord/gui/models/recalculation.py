@@ -43,8 +43,12 @@ class RecalculationModel(BaseModel):
         y = signal.ravel()
         Qn = np.linalg.norm(self.crystal.Q(hkl), axis=1)
         ok = np.isfinite(y) & (Qn >= q_min) & (Qn < q_max) & (Qn > 0)
-        if bragg > 0:
-            ok &= ~np.all(np.abs(hkl - np.round(hkl)) < bragg, axis=1)
+        if bragg > 0:  # the same exclusion as the sampling: spheres (inverse Angstrom) around allowed peaks
+            from rmc_discord.pairs.selection import bragg_mask
+
+            near = np.zeros(len(y), bool)
+            near[ok] = bragg_mask(hkl[ok], s.structure, bragg)
+            ok &= ~near
         if not np.any(ok):
             raise ValueError("no data points in the plane after masking")
         if progress:

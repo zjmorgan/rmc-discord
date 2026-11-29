@@ -84,7 +84,7 @@ def background(structure):
 def occupational(r_max):
     structure = Structure.from_crystal(Crystal.from_cif(str(root / "Ho2Ti2O7_half.cif")))
     active = structure.sites().select(["Ho1"])
-    obs = from_volume(volume.load(root / "occ_ice.nxs"), structure, bragg_radius=0.0, held_out=0.2)
+    obs = from_volume(volume.load(root / "occ_ice.nxs"), structure, bragg_radius=0.0, merge="first", held_out=0.2)
     orbits = pair_orbits(structure, active, r_max)
     fixed = fixed_cluster_orbits(orbits, active, find_clusters(structure, active, 0.5))
     cell, pos = truth_fields(active)
@@ -110,7 +110,7 @@ def occupational(r_max):
 def magnetic(r_max):
     structure = Structure.from_crystal(Crystal.from_cif(str(root / "Ho2Ti2O7.cif")))
     active = structure.sites().select(["Ho1"])
-    obs = from_volume(volume.load(root / "spin_ice.nxs"), structure, bragg_radius=0.0, held_out=0.2)
+    obs = from_volume(volume.load(root / "spin_ice.nxs"), structure, bragg_radius=0.0, merge="first", held_out=0.2)
     orbits = pair_orbits(structure, active, r_max)
     amplitude = magnetic_amplitude(active, {"Ho1": "Ho3+"}, {"Ho3+": 10.0})
     cell, pos = truth_fields(active)

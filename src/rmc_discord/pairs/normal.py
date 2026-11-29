@@ -85,7 +85,7 @@ class NormalEquations:
                                self.g[cols].copy(), self.yy, self.n_obs)
 
 
-def accumulate(design, h, y, sigma, background=None, split=None, tile=20000):
+def accumulate(design, h, y, sigma, background=None, split=None, tile=20000, transform=None):
     """
     Normal equations for rows of ``h`` in tiles.
 
@@ -103,6 +103,11 @@ def accumulate(design, h, y, sigma, background=None, split=None, tile=20000):
         Held-out rows; their equations are accumulated separately.
     tile : int, optional
         Rows per tile.
+    transform : ndarray, (n_design, n), optional
+        Accumulate the equations of ``A @ transform`` instead of ``A``,
+        e.g. :func:`parameter_transform` of the constraints, so that the
+        Gram matrices are those of the free parameters (``n`` columns)
+        rather than of all orbit coefficients.
 
     Returns
     -------
@@ -116,6 +121,8 @@ def accumulate(design, h, y, sigma, background=None, split=None, tile=20000):
     for start in range(0, len(h), tile):
         sl = slice(start, start + tile)
         A = design(h[sl])
+        if transform is not None:
+            A = A @ transform
         B = background(h[sl]) if background is not None else None
         if train is None:
             nb = 0 if B is None else B.shape[1]
@@ -145,7 +152,33 @@ def _transform(neq, parameterization):
     return M, has_scale, offset, k
 
 
-def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10, relative=False):
+def parameter_transform(parameterization):
+    """
+    Design-column map of the parameters of :func:`refine_normal`.
+
+    Returns ``T = [c0 | N]`` (or ``N`` when no coefficient is fixed, i.e.
+    no refined scale), so that ``A @ T`` are the columns of the scale and
+    free parameters; equations accumulated with ``transform=T`` are
+    refined with ``projected=True``.
+    """
+
+    c0, N = parameterization.c0, parameterization.N
+    return np.column_stack([c0, N]) if np.any(c0 != 0) else np.asarray(N, float)
+
+
+def _identity(neq, parameterization):
+    """As :func:`_transform` for equations already in parameter columns."""
+
+    has_scale = bool(np.any(parameterization.c0 != 0))
+    offset = 1 if has_scale else 0
+    k = parameterization.N.shape[1]
+    if neq.n_design != offset + k:
+        raise ValueError(f"expected {offset + k} parameter columns, got {neq.n_design}")
+    return np.eye(neq.n_design + neq.n_background), has_scale, offset, k
+
+
+def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10, relative=False,
+                  projected=False):
     r"""
     Refine from normal equations, as :func:`~rmc_discord.pairs.refine.refine`.
 
@@ -163,6 +196,10 @@ def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10
         ``ridge`` is relative to the mean diagonal of the free-parameter
         normal matrix (independent of the data scale), e.g. ``1e-6`` to
         damp nearly collinear orbits.
+    projected : bool, optional
+        ``neq`` holds the equations of the parameters, accumulated with
+        ``transform=parameter_transform(parameterization)``; the result is
+        the same as from the equations of all orbit coefficients.
 
     Returns
     -------
@@ -175,7 +212,7 @@ def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10
 
     if parameterization is None:
         parameterization = parameterize(neq.n_design, fixed)
-    M, has_scale, offset, k = _transform(neq, parameterization)
+    M, has_scale, offset, k = _transform(neq, parameterization) if not projected else _identity(neq, parameterization)
     G = M.T @ neq.G @ M
     g = M.T @ neq.g
     if ridge > 0 and k:
@@ -209,7 +246,8 @@ def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10
     beta_esd = np.sqrt(np.maximum(np.diag(cov)[offset + k :], 0))
     sv = np.sqrt(np.clip(lam[::-1], 0, None))
     return Refinement(c, esd, free, float(s), float(np.sqrt(max(cov[0, 0], 0))) if has_scale else 0.0,
-                      beta, beta_esd, chi2, neq.n_obs, M.shape[1], int(keep.sum()), sv, cov_c)
+                      beta, beta_esd, chi2, neq.n_obs, M.shape[1], int(keep.sum()), sv, cov_c,
+                      params=p if projected else None)
 
 
 def column_coefficients(result):
@@ -219,6 +257,7 @@ def column_coefficients(result):
 
 
 def held_out_chi2(result, test):
-    """Reduced chi^2 of a refinement on held-out normal equations."""
+    """Reduced chi^2 of a refinement on held-out normal equations (of the same columns as the training ones)."""
 
-    return test.chi2(column_coefficients(result)) / max(1, test.n_obs)
+    q = column_coefficients(result) if result.params is None else result.params
+    return test.chi2(q) / max(1, test.n_obs)

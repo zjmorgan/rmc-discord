@@ -19,7 +19,7 @@ class DataModel(BaseModel):
     # ------------------------------------------------------------------
 
     def load(self, data_file, norm_file=None, subtract_file=None, subtract_norm_file=None, mode="auto",
-             progress=None):
+             scale=1.0, progress=None):
         """
         Load the data volume, an optional normalization (data are then
         counts), and an optional background.
@@ -32,6 +32,9 @@ class DataModel(BaseModel):
         * ``"after"``, already normalized: ``data/norm - bkg``;
         * ``"auto"``: ``"before"`` when the background is on the scale of
           the data counts rather than of the normalized data, else ``"after"``.
+
+        ``scale`` multiplies the background in every case, e.g.
+        ``(data - c bkg)/norm`` (default 1).
         """
         if progress:
             progress("Loading data.", 20)
@@ -53,22 +56,26 @@ class DataModel(BaseModel):
             sub_norm = volume.load(subtract_norm_file)
         normalized = data / norm if norm is not None else data
         display, warning, applied = normalized, None, None
+        scale = float(scale)
+        if not np.isfinite(scale) or scale < 0:
+            raise ValueError("the background scale must be a non-negative number")
+        c = "" if scale == 1 else f"{scale:g}·"
         if sub is not None:
             if sub_norm is not None:
-                applied = "data/norm − bkg/bkg_norm"
-                display = normalized - sub / sub_norm
+                applied = f"data/norm − {c}bkg/bkg_norm"
+                display = normalized - scale * (sub / sub_norm)
             else:
                 if mode == "auto":
                     mode = "before" if norm is not None and _closer(sub, data, normalized) else "after"
                 if mode == "before":
                     if norm is None:
                         raise ValueError("subtracting background counts before normalizing needs a normalization")
-                    applied = "(data − bkg)/norm"
-                    display = (data - sub) / norm
+                    applied = f"(data − {c}bkg)/norm"
+                    display = (data - scale * sub) / norm
                 else:
-                    applied = "data/norm − bkg" if norm is not None else "data − bkg"
-                    warning = scale_warning(normalized, sub)
-                    display = normalized - sub
+                    applied = f"data/norm − {c}bkg" if norm is not None else f"data − {c}bkg"
+                    warning = scale_warning(normalized, scale * sub)
+                    display = normalized - scale * sub
         if sub is not None and warning is None:
             finite = display.signal[np.isfinite(display.signal)]
             if finite.size and np.mean(finite < 0) > 0.5:
@@ -77,8 +84,8 @@ class DataModel(BaseModel):
         if progress:
             progress("Data loaded!", 100)
         return dict(data=data, norm=norm, subtract=sub, display=display, warning=warning, background=applied,
-                    files=dict(data=data_file, norm=norm_file, subtract=subtract_file,
-                               subtract_norm=subtract_norm_file))
+                    scale=scale, files=dict(data=data_file, norm=norm_file, subtract=subtract_file,
+                                            subtract_norm=subtract_norm_file))
 
     def set_loaded(self, loaded):
         self.data, self.norm, self.subtract = loaded["data"], loaded["norm"], loaded["subtract"]
@@ -91,7 +98,8 @@ class DataModel(BaseModel):
                     ranges=[(e[0], e[-1]) for e in v.edges],
                     measured=float(np.mean(np.isfinite(v.signal))))
 
-    def sample(self, q_min, q_max, bragg_radius, rings, f_sys, merge, extra, held_out, seed=0, progress=None):
+    def sample(self, q_min, q_max, bragg_radius, rings, f_sys, merge, extra, held_out, planes=(), seed=0,
+               progress=None):
         """
         Observations from the displayed volume (bins as measured).
 
@@ -101,12 +109,13 @@ class DataModel(BaseModel):
         if progress:
             progress("Masking and merging equivalent bins.", 20)
         obs = from_volume(self.display, self.session.structure, bragg_radius=bragg_radius, q_range=(q_min, q_max),
-                          rings=rings, merge=merge, extra=extra, error_floor=f_sys, held_out=held_out, seed=seed)
+                          rings=rings, merge=merge, extra=extra, error_floor=f_sys, held_out=held_out, seed=seed,
+                          planes=planes)
         if progress:
             progress("Sampled!", 100)
         info = obs.info
         summary = dict(points=len(obs), bins=info["bins"], bragg=info.get("bragg", 0), rings=info.get("rings", 0),
-                       held=int(obs.held.sum()), masked=info["masked"])
+                       planes=info.get("planes", 0), held=int(obs.held.sum()), masked=info["masked"])
         return obs, summary
 
     # ------------------------------------------------------------------
@@ -201,7 +210,7 @@ class DataModel(BaseModel):
         return self._in_slice(s.h, normal, value, thickness)
 
     def masked_points_in_slice(self, normal, value, thickness):
-        """Commensurate points removed by the Bragg and powder-ring masks, in the slab."""
+        """Points removed by the Bragg, powder-ring and plane masks, in the slab."""
         masked = getattr(self, "masked", None)
         if masked is None:
             return None
@@ -251,7 +260,7 @@ class DataModel(BaseModel):
             layers = [dict(points=points, scalars=np.log10(np.maximum(y, floor)), name="log10 I")]
         masked = getattr(self, "masked", None)
         if masks and masked is not None:
-            for key, rgb in (("bragg", "red"), ("rings", "orange")):
+            for key, rgb in (("bragg", "red"), ("rings", "orange"), ("planes", "purple")):
                 hkl = masked.get(key)
                 if hkl is not None and len(hkl):
                     layers.append(dict(points=hkl[subset(len(hkl))] @ self.crystal.B.T, color=rgb, name=key))
@@ -277,3 +286,32 @@ def _closer(background, counts, normalized):
     if not all(np.isfinite(v) and v > 0 for v in (b, c, n)):
         return False
     return abs(np.log(b / c)) < abs(np.log(b / n))
+
+
+def parse_planes(text):
+    """
+    Planes to exclude from text such as ``"l = 0 ± 0.15; [1,1,0] = 2 ± 0.1"``.
+
+    Each entry (separated by ``;``) is a direction, either a letter ``h``,
+    ``k`` or ``l`` or three numbers, then the value and the half width, all
+    in r.l.u. Returns a tuple of ``(normal, value, half_width)``.
+    """
+    import re
+
+    planes = []
+    for entry in text.split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        letter = re.match(r"^\s*([hkl])\b", entry, flags=re.IGNORECASE)
+        numbers = [float(v) for v in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", entry)]
+        if letter:
+            normal = np.eye(3)["hkl".index(letter.group(1).lower())]
+        elif len(numbers) == 5:
+            normal, numbers = np.array(numbers[:3]), numbers[3:]
+        else:
+            raise ValueError(f"cannot read the plane {entry!r}: use e.g. 'l = 0 ± 0.15' or '[0,0,1] = 0 ± 0.15'")
+        if len(numbers) != 2 or numbers[1] < 0 or not np.any(normal):
+            raise ValueError(f"cannot read the plane {entry!r}: give a value and a half width, e.g. 'l = 0 ± 0.15'")
+        planes.append((tuple(normal), numbers[0], numbers[1]))
+    return tuple(planes)

@@ -63,6 +63,7 @@ class Refinement:
     rank: int
     singular_values: np.ndarray
     cov: np.ndarray = None  # covariance of c (streaming solver)
+    params: np.ndarray = None  # (scale?, free, background) when refined from projected equations
 
     @property
     def reduced_chi2(self):

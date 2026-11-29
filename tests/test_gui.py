@@ -38,6 +38,25 @@ def test_parse_mapping():
         parse_mapping("C1 O7")
 
 
+def test_save_dialog_extension():
+    from rmc_discord.gui.views.base_view import with_extension
+
+    assert with_extension("/d/corr_20x20x50", "HDF5 files (*.h5)") == "/d/corr_20x20x50.h5"
+    assert with_extension("/d/fit_0.1", "HDF5 files (*.h5 *.hdf5)") == "/d/fit_0.1.h5"
+    assert with_extension("/d/x.hdf5", "HDF5 files (*.h5 *.hdf5)") == "/d/x.hdf5"
+    assert with_extension("", "HDF5 files (*.h5)") == ""
+
+
+def test_base_widgets_not_shadowed(window):
+    # a tab that reuses a base-view widget name silently breaks the shared toolbar (compass, notation, screenshot)
+    for view in window.views:
+        assert view.axes_box.text() == "Show Axes"
+        assert view.recip_box.text() == "Toggle Reciprocal Lattice"
+        assert view.proj_box.text() == "Enable Parallel Projection"
+        assert view.view_combo.itemText(0) == "[hkl]"
+        assert view.save_button.text() == "Save Screenshot"
+
+
 def test_structure_workflow(window):
     from qtpy.QtCore import Qt
 
@@ -46,6 +65,7 @@ def test_structure_workflow(window):
     assert not w.workflow.item(2).flags() & Qt.ItemIsEnabled
     w.structure.load_cif(str(LEGACY_DATA / "Ba3Co2O6(CO3)0.6.cif"))
     assert w.session.crystal is not None and w.session.structure is not None
+    assert sv.axes_show() and sv.plotter.renderer.axes_widget is not None  # the lattice compass is shown
     labels = [sv.site_table.item(i, 1).text() for i in range(sv.site_table.rowCount())]
     assert {"C1", "C2", "O7", "O8"} <= set(labels)
     assert w.workflow.item(1).flags() & Qt.ItemIsEnabled
@@ -61,7 +81,15 @@ def test_structure_workflow(window):
     assert occupancies["C1"] == 0.9
     sv.r_max_spin.setValue(6.0)
     channels, magnetic, r_max, cluster, axis, difference = sv.get_model_parameters()
-    assert channels == dict(occupancy=True, size_effect=False, displacement=False) and magnetic is None
+    assert channels == dict(occupancy=True, size_effect=False, displacement=False, self_term=False) and magnetic is None
+    # the fixed Einstein TDS term goes with the displacement channel only, and is off by default
+    assert not sv.self_term_box.isEnabled() and not sv.self_term_box.isChecked()
+    sv.self_term_box.setChecked(True)
+    assert sv.get_model_parameters()[0]["self_term"] is False  # no displacement channel
+    sv.displacement_box.setChecked(True)
+    assert sv.self_term_box.isEnabled() and sv.get_model_parameters()[0]["self_term"] is True
+    sv.displacement_box.setChecked(False)
+    sv.self_term_box.setChecked(False)
 
     result = w.structure.model.build_model(sv.get_cell(), occupancies, sv.get_active_labels(), channels, magnetic,
                                            {}, {}, r_max, cluster, axis, difference)
@@ -73,9 +101,95 @@ def test_structure_workflow(window):
     assert sv.model_table.rowCount() == 1 and sv.model_table.item(0, 0).text() == "occupancy"
     assert w.workflow.item(0).toolTip() == "Done"
     assert sv.model_lines[1].text() == "occupancy"
+    assert sv.model_lines[6].text() == "none (sites independent)"  # C1 and C2 only: no oxygens to group
 
     sv.set_display("Model Sites")
     w.structure.redraw()
+
+    # right-click picking: two atoms give their pair and distance
+    sv.set_display(sv.display_combo.itemText(0))
+    w.structure.redraw()
+    atoms = sv._atoms
+    i = int(np.flatnonzero(atoms["labels"] == "C1")[0])
+    j = int(np.argmin(np.where(atoms["labels"] == "O7", np.linalg.norm(atoms["r"] - atoms["r"][i], axis=1), np.inf)))
+    assert "right-click" in sv.pick_atom(atoms["r"][i] + 0.01)
+    message = sv.pick_atom(atoms["r"][j])
+    assert message.startswith("C1 (") and " - O7 (" in message
+    assert f"{np.linalg.norm(atoms['r'][j] - atoms['r'][i]):.3f} Å" in message
+
+    # bonds extend across the cell boundary: the outside partners are added
+    n_cell = len(sv._atoms["r"])
+    sv.bond_box.setChecked(True)
+    w.structure.redraw()
+    assert len(sv._atoms["r"]) > n_cell and "bonds" in sv.plotter.actors
+    cell = w.structure.model.unit_cell_atoms()
+    assert len(w.structure.model.bonds(cell, complete=False)[1]) < len(w.structure.model.bonds(cell)[1])
+    style, pairs = w.structure.model.bonds(w.structure.model.unit_cell_atoms(), max_length=1.5)
+    names = {tuple(sorted((style["labels"][a], style["labels"][b]))) for a, b in pairs}
+    assert names == {("C1", "O7"), ("C2", "O8")}  # carbonate C-O only below 1.5 A
+    d = np.linalg.norm(style["r"][pairs[:, 0]] - style["r"][pairs[:, 1]], axis=1)
+    assert np.all((d > 1.2) & (d < 1.45))
+    sv.bond_box.setChecked(False)
+    w.structure.redraw()
+    assert "bonds" not in sv.plotter.actors and len(sv._atoms["r"]) == n_cell
+
+    # per-axis pair range: long along c only
+    spherical = result
+    assert sv.r_c_spin.isHidden()
+    sv.per_axis_box.setChecked(True)
+    assert not sv.r_c_spin.isHidden() and sv.r_c_spin.value() == 6.0
+    sv.r_c_spin.setValue(15.0)
+    assert sv.get_range() == (6.0, 6.0, 15.0)
+    result = w.structure.model.build_model(sv.get_cell(), occupancies, sv.get_active_labels(), channels, magnetic,
+                                           {}, {}, sv.get_range(), cluster, axis, difference)
+    w.structure.build_complete(result)
+    assert w.session.model.spec.r_max == (6.0, 6.0, 15.0)
+    assert sv.model_lines[2].text() == "6 × 6 × 15 Å"
+    assert w.session.model.blocks[0].orbits.n_orbits > model.blocks[0].orbits.n_orbits
+    sv.per_axis_box.setChecked(False)
+    assert sv.get_range() == 6.0
+    w.structure.build_complete(spherical)  # later tests fit the 6 A model
+
+
+def test_magnetic_rows_from_charged_type_symbols():
+    """CIF type symbols with charges (Ho3+) are magnetic; ions the CIF names without a moment (Ti4+) are not."""
+    from types import SimpleNamespace
+
+    from rmc_discord.crystal.structure import Crystal
+    from rmc_discord.gui.models.structure import StructureModel
+
+    cif = """data_x
+_cell_length_a 10.1
+_cell_length_b 10.1
+_cell_length_c 10.1
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_name_H-M_alt 'F d -3 m :2'
+_space_group_IT_number 227
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_U_iso_or_equiv
+Ho1 Ho3+ 0.5 0.5 0.5 1 0.003
+Ti1 Ti4+ 0 0 0 1 0.003
+O1 O2- 0.3302 0.125 0.125 1 0.005
+"""
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "ho.cif"
+        path.write_text(cif)
+        crystal = Crystal.from_cif(str(path))
+    model = StructureModel.__new__(StructureModel)
+    model.session = SimpleNamespace(crystal=crystal)
+    rows = model.magnetic_rows()
+    assert [(r["label"], r["ion"]) for r in rows] == [("Ho1", "Ho3+")]
 
 
 def test_magnetic_positions_group_mixed_sites():
@@ -177,15 +291,31 @@ def test_refinement_workflow(window):
     dv.merge_combo.setCurrentIndex(0)
     dv.held_line.setText("0.2")
     dv.f_sys_line.setText("0")  # the default 3% floor would swamp the 0.1% synthetic noise
+    from rmc_discord.gui.models.data import parse_planes
+
+    assert parse_planes("l = 0 ± 0.15; [1,1,0] = 2 ± 0.1") == (((0.0, 0.0, 1.0), 0.0, 0.15), ((1.0, 1.0, 0.0), 2.0, 0.1))
+    assert parse_planes("") == ()
+    with pytest.raises(ValueError):
+        parse_planes("l = 0")
+    dv.planes_line.setText("l = 0.125 ± 0.01")  # the test volume's l centers are +/-0.125, +/-0.375, ...
     params = dv.get_sampling()
-    assert params[5] == "mean" and params[7] == 0.2
+    assert params[5] == "mean" and params[7] == 0.2 and params[8] == (((0.0, 0.0, 1.0), 0.125, 0.01),)
+    excluded, summary_planes = dm.sample(*params)
+    # the plane and its mirror image l = -0.125 (a Laue image) are both excluded
+    assert summary_planes["planes"] > 0 and np.all(np.abs(np.abs(excluded.h[:, 2]) - 0.125) > 0.01)
+    dv.planes_line.setText("")
+    params = dv.get_sampling()
     obs, summary = dm.sample(*params)
     w.data.sample_complete((obs, summary))
     assert w.session.sample is obs and len(obs) < summary["bins"]  # equivalent bins merged
     assert dv.get_view()[0] == "observations"  # the 3-D view switches to what was sampled
+    assert dv.get_background_scale() == 1.0
+    dv.background_scale_line.setText("0.8")
+    assert dv.get_background_scale() == 0.8
+    dv.background_scale_line.setText("1")
     layers = dm.cloud(masks=True, color="held out", max_points=100)
     assert len(layers[0]["points"]) == min(100, len(obs)) and set(np.unique(layers[0]["scalars"])) <= {0.0, 1.0}
-    dv.view_combo.setCurrentIndex(0)  # back to the planes
+    dv.show_combo.setCurrentIndex(0)  # back to the planes
     assert w.workflow.item(2).flags() & Qt.ItemIsEnabled
 
     rv = w.refinement_view
@@ -242,6 +372,7 @@ def test_correlations_and_recalculation(window):
     keys = [rv.quantity_combo.itemData(i) for i in range(rv.quantity_combo.count())]
     assert keys == ["model", "background", "occupancy"]
     rm = w.recalculation.model
+    assert float(rv.bragg_line.text()) == w.session.sample.info["bragg_radius"]  # as sampled on the Data tab
     res = rm.recalculate("model", 2, 0.125, 0, 100, 0.12)
     # the plane has little structure compared with the noise, so r is modest; chi2 is the test
     assert res["data"].shape == (31, 31) and res["chi2"] < 1.5 and res["r"] > 0.5
@@ -249,6 +380,15 @@ def test_correlations_and_recalculation(window):
     assert np.all(np.isfinite(part["model"]) == np.isfinite(res["model"]))
     w.recalculation.recalculate_complete(res)
     assert w.workflow.item(4).toolTip() == "Done"
+    # another channel of the same fit: picking it in "Show" recalculates (in the worker)
+    calls = []
+    w.recalculation.recalculate = lambda: calls.append(rv.get_parameters()[0])
+    rv.quantity_combo.setCurrentIndex(keys.index("occupancy"))
+    assert calls == ["occupancy"]
+    del w.recalculation.recalculate
+    # a new fit clears the earlier picture instead of leaving it as if current
+    w.session.correlations_changed.emit()
+    assert rm.result is None and "recalculate" in rv.info.text().lower()
 
 
 def test_camera_rotations():
@@ -391,3 +531,15 @@ def test_background_normalization(tmp_path):
     after = model.load(files["data"], files["norm"], normalized["bkg"])
     assert after["background"] == "data/norm − bkg" and after["warning"] is None
     assert np.allclose(after["display"].signal, expected)
+
+    # optional factor c on the background, e.g. (data − c·bkg)/norm
+    scaled = model.load(files["data"], files["norm"], same["bkg"], scale=0.5)
+    assert scaled["background"] == "(data − 0.5·bkg)/norm"
+    assert np.allclose(scaled["display"].signal, (0.05 * norm + 1.0 - 0.5 * 0.04 * norm) / norm)
+    four = model.load(files["data"], files["norm"], files["bkg"], files["bkg_norm"], scale=2.0)
+    assert four["background"] == "data/norm − 2·bkg/bkg_norm"
+    assert np.allclose(four["display"].signal, (0.05 * norm + 1.0) / norm - 2 * 0.04)
+    v = Volume(np.ones((2, 2, 2)), np.full((2, 2, 2), 4.0), [np.linspace(0, 1, 3)] * 3, np.eye(3))
+    assert np.allclose((3 * v).signal, 3) and np.allclose((v * 3).variance, 36)
+    with pytest.raises(ValueError):
+        model.load(files["data"], files["norm"], same["bkg"], scale=-1)

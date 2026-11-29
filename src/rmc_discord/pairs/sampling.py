@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from rmc_discord.pairs.selection import bragg_mask, canonical, powder_ring_mask
+from rmc_discord.pairs.selection import bragg_mask, canonical, in_fundamental_domain, laue_operators, powder_ring_mask
 
 
 @dataclass
@@ -79,6 +79,7 @@ def from_volume(
     error_floor=0.0,
     held_out=0.1,
     seed=0,
+    planes=(),
 ):
     r"""
     Observations from a volume.
@@ -100,7 +101,9 @@ def from_volume(
         Mask powder rings found in the radial profile.
     merge : {"mean", "first", None}, optional
         Merge Laue-equivalent bins: inverse-variance mean (for data that
-        are not symmetrized), one member (symmetrized data), or keep all.
+        are not symmetrized), one member (symmetrized data: only bins in
+        the fundamental domain are kept, which also covers operators that
+        do not map the grid onto itself), or keep all.
     extra : sequence, optional
         Extra Laue operators when the data symmetry exceeds the
         structure's (see :func:`~rmc_discord.pairs.selection.laue_operators`).
@@ -109,6 +112,11 @@ def from_volume(
         \sigma^2 + (f y)^2`.
     held_out : float, optional
         Fraction of observations held out for validation.
+    planes : sequence of (normal, value, half_width), optional
+        Planes to exclude, e.g. ``((0, 0, 1), 0.0, 0.15)`` for the slab
+        ``|l| <= 0.15``: bins with ``|h . normal - value| <= half_width``
+        for any Laue image of ``h`` (artefacts copied by symmetrization are
+        masked on every equivalent plane).
     seed : int, optional
         Seed of the held-out split.
 
@@ -131,7 +139,17 @@ def from_volume(
     keep &= (Q >= q_range[0]) & (Q <= q_range[1])
     if h_max is not None:
         keep &= np.all(np.abs(h) <= h_max, axis=1)
-    masked = {"bragg": h[:0], "rings": h[:0]}
+    masked = {"bragg": h[:0], "rings": h[:0], "planes": h[:0]}
+    if planes:
+        on = np.zeros(len(h), bool)
+        W = laue_operators(structure, extra).astype(float)
+        for normal, value, half_width in planes:
+            normal = np.asarray(normal, float)
+            for w in W:
+                on[keep] |= np.abs((h[keep] @ w) @ normal - value) <= half_width
+        info["planes"] = int((on & keep).sum())
+        masked["planes"] = h[on & keep]
+        keep &= ~on
     if bragg_radius > 0:
         bragg = np.zeros(len(h), bool)
         bragg[keep] = bragg_mask(h[keep], structure, bragg_radius)
@@ -150,6 +168,13 @@ def from_volume(
     var = var + (error_floor * y) ** 2
 
     count = np.ones(len(y), dtype=np.int64)
+    if merge == "first" and len(y):
+        # symmetrized data: keep the bins in the fundamental domain. Merging by exact images alone
+        # misses operators that do not map the grid onto itself (e.g. the 6-fold on an orthogonal
+        # grid), which would keep correlated copies of one orbit and leak them across the held-out split.
+        inside = in_fundamental_domain(h, structure, extra=extra)
+        info["outside_domain"] = int((~inside).sum())
+        y, var, index, h = y[inside], var[inside], index[inside], h[inside]
     if merge is not None and len(y):
         key = canonical(h, structure, extra=extra)
         _, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
