@@ -213,7 +213,35 @@ class MainWindow(QMainWindow):
                           f'<a href="{doi}">{doi}</a>')
 
 
+def _crash_log():
+    """
+    Record fatal errors (segfaults, with the Python stack of every thread)
+    and uncaught exceptions in ``~/.rmc_discord/crash.log``.
+    """
+    import faulthandler
+    import time
+    import traceback
+
+    path = Path.home() / ".rmc_discord" / "crash.log"
+    try:
+        path.parent.mkdir(exist_ok=True)
+        log = open(path, "a", buffering=1)
+    except OSError:
+        return None
+    log.write(f"\n=== rmc-discord started {time.strftime('%Y-%m-%d %H:%M:%S')} (pid {os.getpid()})\n")
+    faulthandler.enable(file=log, all_threads=True)
+    default = sys.excepthook
+
+    def hook(*exc):
+        log.write(f"--- uncaught exception {time.strftime('%H:%M:%S')}\n" + "".join(traceback.format_exception(*exc)))
+        default(*exc)
+
+    sys.excepthook = hook
+    return log
+
+
 def gui():
+    _log = _crash_log()  # noqa: F841 (kept open for the session)
     app = QApplication.instance() or QApplication(sys.argv)
     theme.apply(app)
     window = MainWindow()

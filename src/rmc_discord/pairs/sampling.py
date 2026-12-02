@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from rmc_discord.pairs.selection import bragg_mask, canonical, in_fundamental_domain, laue_operators, powder_ring_mask
+from rmc_discord.pairs.selection import (bragg_mask, canonical, coset_operators, in_fundamental_domain, laue_operators,
+                                         powder_ring_mask)
+from rmc_discord.pairs.twins import _normalized, closure
 
 
 @dataclass
@@ -76,6 +78,8 @@ def from_volume(
     rings=False,
     merge="mean",
     extra=(),
+    symmetry=None,
+    twins=None,
     error_floor=0.0,
     held_out=0.1,
     seed=0,
@@ -106,7 +110,18 @@ def from_volume(
         do not map the grid onto itself), or keep all.
     extra : sequence, optional
         Extra Laue operators when the data symmetry exceeds the
-        structure's (see :func:`~rmc_discord.pairs.selection.laue_operators`).
+        structure's (see :func:`~rmc_discord.pairs.selection.laue_operators`):
+        equal twin domains over the cosets, merged by the enlarged group.
+    symmetry : sequence of (3, 3), optional
+        Rotations (``x, y, z`` convention, ``h @ R``) to merge equivalent
+        bins by, e.g. a subset of the Laue group; their closure is used.
+        Default: the Laue group with ``extra``.
+    twins : sequence of (R, fraction), optional
+        Twin domains (:mod:`~rmc_discord.pairs.twins`): rotations and
+        relative volume fractions, the main domain ``(identity, f_0)``
+        included. The Bragg peaks of every domain are masked, and the fit
+        averages the model over the domains with these weights. Default:
+        from ``extra``.
     error_floor : float, optional
         Relative uncertainty added in quadrature, :math:`\sigma^2 \to
         \sigma^2 + (f y)^2`.
@@ -126,6 +141,12 @@ def from_volume(
 
     """
 
+    if twins is None:
+        twins = [(R, 1.0) for R in coset_operators(structure, extra)] if extra else [(np.eye(3), 1.0)]
+    twins = _normalized(twins)
+    ops = (laue_operators(structure, extra).astype(float) if symmetry is None
+           else np.array(closure([np.asarray(R, float) for R in symmetry])))
+
     valid = np.isfinite(volume.signal) & np.isfinite(volume.variance) & (volume.variance > 0)
     index = np.argwhere(valid)
     h = volume.hkl(index)
@@ -142,7 +163,7 @@ def from_volume(
     masked = {"bragg": h[:0], "rings": h[:0], "planes": h[:0]}
     if planes:
         on = np.zeros(len(h), bool)
-        W = laue_operators(structure, extra).astype(float)
+        W = ops
         for normal, value, half_width in planes:
             normal = np.asarray(normal, float)
             for w in W:
@@ -152,7 +173,7 @@ def from_volume(
         keep &= ~on
     if bragg_radius > 0:
         bragg = np.zeros(len(h), bool)
-        bragg[keep] = bragg_mask(h[keep], structure, bragg_radius)
+        bragg[keep] = bragg_mask(h[keep], structure, bragg_radius, domains=[R for R, _ in twins])
         info["bragg"] = int((bragg & keep).sum())
         masked["bragg"] = h[bragg & keep]
         keep &= ~bragg
@@ -172,11 +193,11 @@ def from_volume(
         # symmetrized data: keep the bins in the fundamental domain. Merging by exact images alone
         # misses operators that do not map the grid onto itself (e.g. the 6-fold on an orthogonal
         # grid), which would keep correlated copies of one orbit and leak them across the held-out split.
-        inside = in_fundamental_domain(h, structure, extra=extra)
+        inside = in_fundamental_domain(h, structure, operators=ops)
         info["outside_domain"] = int((~inside).sum())
         y, var, index, h = y[inside], var[inside], index[inside], h[inside]
     if merge is not None and len(y):
-        key = canonical(h, structure, extra=extra)
+        key = canonical(h, structure, operators=ops)
         _, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
         inverse = inverse.ravel()
         count = np.bincount(inverse)
@@ -190,6 +211,8 @@ def from_volume(
         index, h = index[first], h[first]
     info["observations"] = int(len(y))
     info["extra"] = tuple(extra)
+    info["symmetry"] = int(len(ops))
+    info["twins"] = tuple((R.tolist(), f) for R, f in twins)
 
     held = np.random.default_rng(seed).random(len(y)) < held_out
     return Observations(h, y, np.sqrt(var), index, count, np.asarray(volume.widths, float),

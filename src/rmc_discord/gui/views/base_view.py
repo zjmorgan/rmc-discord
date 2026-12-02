@@ -248,12 +248,12 @@ class BaseView(QWidget):
         view_tab = QTabWidget()
 
         self.view_combo = QComboBox(self)
-        self.view_combo.addItems(["[hkl]", "[uvw]"])
+        self.view_combo.addItems(["[h,k,l]", "[x,y,z]"])
         self.view_combo.setToolTip("Select axis notation for the view direction.")
         self.view_combo.currentIndexChanged.connect(self.update_labels)
 
         self.viewup_combo = QComboBox(self)
-        self.viewup_combo.addItems(["[hkl]", "[uvw]"])
+        self.viewup_combo.addItems(["[h,k,l]", "[x,y,z]"])
         self.viewup_combo.setToolTip("Select axis notation for the up direction.")
         self.viewup_combo.currentIndexChanged.connect(self.update_labels)
         decorate_combo(self.view_combo)
@@ -268,7 +268,7 @@ class BaseView(QWidget):
             for lines, what in ((self.axis_lines, "view"), (self.axisup_lines, "up")):
                 lines[i].setValidator(validator)
                 lines[i].setPlaceholderText(t)
-                lines[i].setToolTip(f"{ordinal[i]} component of the {what} direction (e.g., {t} or {'uvw'[i]}).")
+                lines[i].setToolTip(f"{ordinal[i]} component of the {what} direction (e.g., {t} or {'xyz'[i]}).")
         self.axis_labels = [QLabel(t, self) for t in "hkl"]
         self.axisup_labels = [QLabel(t, self) for t in "hkl"]
 
@@ -378,6 +378,15 @@ class BaseView(QWidget):
             lattice_layout.addWidget(line, i // 3, 2 * (i % 3) + 1)
         lattice_layout.addWidget(QLabel("Å"), 0, 6)
         lattice_layout.addWidget(QLabel("°"), 1, 6)
+        self.volume_line, self.symbol_line, self.number_line = QLineEdit(), QLineEdit(), QLineEdit()
+        # volume on the right, under c and γ, with its unit outside the box like Å and °
+        for k, (name, line) in enumerate(zip(["Group:", "No.:", "V:"],
+                                             [self.symbol_line, self.number_line, self.volume_line])):
+            line.setReadOnly(True)
+            lattice_layout.addWidget(QLabel(name, self), 2, 2 * k)
+            lattice_layout.addWidget(line, 2, 2 * k + 1)
+        lattice_layout.addWidget(QLabel("Å³"), 2, 6)
+        self.volume_line.setToolTip("Unit-cell volume.")
 
         names = ["Group:", "Channels:", "r max:", "Orbits:", "Coefficients:", "Free:", "Clusters:"]
         self.model_lines = [QLineEdit() for _ in names]
@@ -473,9 +482,12 @@ class BaseView(QWidget):
             box.setDetailedText(details)
         box.exec_() if hasattr(box, "exec_") else box.exec()
 
-    def set_lattice_parameters(self, a, b, c, alpha, beta, gamma):
-        for line, v, fmt in zip(self.lattice_lines, (a, b, c, alpha, beta, gamma), ["{:.5f}"] * 3 + ["{:.3f}"] * 3):
-            line.setText(fmt.format(v))
+    def set_lattice_parameters(self, a, b, c, alpha, beta, gamma, volume=None, symbol="", number=None):
+        for line, x, fmt in zip(self.lattice_lines, (a, b, c, alpha, beta, gamma), ["{:.5f}"] * 3 + ["{:.3f}"] * 3):
+            line.setText(fmt.format(x))
+        self.volume_line.setText("" if volume is None else f"{volume:.3f}")
+        self.symbol_line.setText(str(symbol))
+        self.number_line.setText("" if number is None else str(number))
 
     def set_model_info(self, group, channels, r_max, n_orbits, n_coefficients, n_free, clusters=""):
         values = [str(group), str(channels), str(r_max), str(n_orbits), str(n_coefficients), str(n_free),
@@ -675,11 +687,11 @@ class BaseView(QWidget):
         self._view([0, -1, 0], [0, 0, 1])
 
     def update_labels(self):
-        letters = "hkl" if self.view_combo.currentText() == "[hkl]" else "uvw"
+        letters = "hkl" if self.view_combo.currentText() == "[h,k,l]" else "xyz"
         for label, line, t in zip(self.axis_labels, self.axis_lines, letters):
             label.setText(t)
             line.setPlaceholderText(t)
-        letters = "hkl" if self.viewup_combo.currentText() == "[hkl]" else "uvw"
+        letters = "hkl" if self.viewup_combo.currentText() == "[h,k,l]" else "xyz"
         for label, line, t in zip(self.axisup_labels, self.axisup_lines, letters):
             label.setText(t)
             line.setPlaceholderText(t)

@@ -11,7 +11,14 @@ class DataPresenter(BasePresenter):
         self.view.connect_load(self.load)
         self.view.connect_sample(self.sample)
         self.view.connect_slice(self.update_slice)
+        self.view.connect_cut(self.update_cut)
+        self.view.connect_cut_csv(self.write_cut)
         self.view.connect_view(self.update_view)
+        self.view.connect_twins(self.update_twins)
+        self.view.connect_symmetry(self.update_group)
+        self.model.session.crystal_changed.connect(self.update_twins)
+        self._symmetry_rows = []
+        self._updating = False  # re-entrancy guard of the symmetry and twin tables
 
     def browse(self, key):
         filename = self.view.nxs_file_dialog()
@@ -41,7 +48,71 @@ class DataPresenter(BasePresenter):
         self.update_complete(loaded.get("warning") or "Data loaded!")
         self.view.set_plane_names(names)
         self.update_slice()
+        self.update_cut()
         self.view.reset_view()
+
+    # symmetry and twins
+
+    def update_twins(self):
+        """Twin rows changed (or a new structure): rebuild the operator table, valid operators checked."""
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            self._update_twins()
+        finally:
+            self._updating = False
+
+    def _update_twins(self):
+        rows = self.view.get_twin_rows()
+        self.view.set_twin_forms(self.model.twin_forms(rows))
+        try:
+            twins = self.model.parse_twins(rows)
+        except ValueError as error:
+            self.view.set_main_fraction(None)
+            self.view.set_twin_condition(f"{error}", error=True)
+            self.view.set_group_info(str(error), f"Twins: {error}")
+            return
+        self.view.set_main_fraction(twins[0][1])
+        self.view.set_twin_condition(self.model.fraction_condition(twins))
+        self._symmetry_rows = self.model.symmetry_rows(twins)
+        self.view.set_symmetry(self._symmetry_rows)
+        self._update_group()
+
+    def update_group(self):
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            self._update_group()
+        finally:
+            self._updating = False
+
+    def _update_group(self):
+        rows = self._symmetry_rows
+        if not rows:
+            self.view.set_group_info("", "Load a CIF for the symmetry operators.")
+            return
+        checks = self.view.get_symmetry_checks()
+        group, invalid = self.model.merging_group(rows, checks)
+        n_twins = len(self.view.get_twin_rows())
+        text = f"{len(group)} operators merge bins (the group of the {sum(checks)} checked)."
+        if len(group) > sum(checks):
+            text += " Products of the checked operators are included."
+        if invalid:
+            text += f" Warning: {invalid} of them are not symmetries of the twinned data."
+        domains = "1 domain" if n_twins == 1 else f"{n_twins} twin domains"
+        self.view.set_group_info(text, f"Symmetry: {len(group)} of {len(rows)} operators, {domains} "
+                                       "(Symmetry && Twins tab).".replace("&&", "&"))
+
+    def symmetry_and_twins(self):
+        """``(symmetry rotations, twins)`` for sampling; ``ValueError`` for unreadable twin rows."""
+        twins = self.model.parse_twins(self.view.get_twin_rows())
+        if not self._symmetry_rows:
+            self.update_twins()
+        checks = self.view.get_symmetry_checks()
+        symmetry = [r["R"] for r, on in zip(self._symmetry_rows, checks) if on]
+        return symmetry, twins
 
     def sample(self):
         if self.model.display is None:
@@ -50,12 +121,13 @@ class DataPresenter(BasePresenter):
             return self.update_status("Load a CIF first (Structure).")
         try:
             params = self.view.get_sampling()
-        except ValueError as error:  # unreadable excluded planes
+            symmetry, twins = self.symmetry_and_twins()
+        except ValueError as error:  # unreadable excluded planes or twin domains
             return self.update_status(str(error))
         if params is None:
             return self.update_invalid()
         self.update_processing("Sampling.", 5)
-        self.run_task(self.model.sample, self.sample_complete, *params)
+        self.run_task(self.model.sample, self.sample_complete, *params, symmetry, twins)
 
     def sample_complete(self, result):
         sample, summary = result
@@ -65,13 +137,21 @@ class DataPresenter(BasePresenter):
             f"{summary['points']:,} observations ({summary['held']:,} held out) from {summary['bins']:,} measured "
             f"bins ({summary['bragg']:,} near Bragg peaks, {summary['rings']:,} on powder rings, "
             f"{summary.get('planes', 0):,} on excluded planes, rest outside |Q| "
-            "or merged with equivalents). Check \"Show Masked Points\" on the Slice tab to see the masks."
+            f"or merged by {summary.get('symmetry') or 'the'} symmetry operators"
+            + (f"; Bragg peaks of {summary['domains']} twin domains masked, fractions "
+               + " + ".join(f"{f:.3g}" for f in summary["fractions"]) + " = 1"
+               if summary.get("domains", 1) > 1 else "")
+            + "). Check \"Show Masked Points\" on the Slice tab to see the masks."
         )
         if self.view.get_view()[0] == "planes":  # show what was sampled (drawn by update_slice)
             self.view.show_combo.blockSignals(True)
             self.view.show_combo.setCurrentIndex(1)
             self.view.show_combo.blockSignals(False)
         self.update_slice()
+        warning = self.model.lattice_mismatch()
+        if warning:
+            self.view.set_sample_info(self.view.sample_info.text() + " " + warning)
+            return self.update_status(warning)
         self.update_complete(f"{len(sample):,} observations!")
 
     def update_slice(self, *args):
@@ -90,6 +170,35 @@ class DataPresenter(BasePresenter):
         title = f"{names[normal]} = {value:g} ± {thickness / 2:g}"
         self.view.draw_slice(image, ea, eb, transform, [names[a] for a in axes], title, points, masked)
         self.update_view()
+
+    def compute_cut(self):
+        if self.model.display is None or self.model.crystal is None:
+            return None
+        params = self.view.get_cut()
+        if params is None:
+            return None
+        origin, direction, radius, step, t_range = params
+        return self.model.cut(origin, direction, radius, step, t_range)
+
+    def update_cut(self, *args):
+        if self.model.display is None or self.model.crystal is None:
+            return
+        try:
+            cut = self.compute_cut()
+        except ValueError as e:
+            return self.update_status(str(e))
+        if self.view.get_cut() is None:
+            return self.update_status("Check the cut: origin, a nonzero direction and a radius.")
+        self.view.draw_cut(cut)
+
+    def write_cut(self):
+        cut = self.compute_cut()
+        if cut is None:
+            return self.update_status("No cut to write.")
+        filename = self.view.save_file_dialog("Write cut", "CSV files (*.csv)")
+        if filename:
+            self.model.write_cut(cut, filename)
+            self.update_complete(f"Wrote {filename}.")
 
     def update_view(self, *args):
         """The 3-D view: planes of the volume, or the observations (and masks) once sampled."""

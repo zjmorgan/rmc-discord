@@ -84,8 +84,9 @@ def _groups(block, thermal):
 
     The prefactor of a pair is a product of per-site factors,
     :math:`e^{-W_i} e^{-W_j}` times :math:`a_i a_j` (or :math:`a^2_i` on
-    magnetic self pairs), so pairs are grouped by the (unordered) classes
-    of their two sites.
+    magnetic self pairs, or the X-ray forms :math:`f_i f_j / f_i(0)
+    f_j(0)`), so pairs are grouped by the (unordered) classes of their two
+    sites.
 
     Returns
     -------
@@ -107,6 +108,10 @@ def _groups(block, thermal):
         _, amp_site = np.unique(np.round(np.vstack([a, a2]).T, 10), axis=0, return_inverse=True)
         amp_site = amp_site.ravel()
         self_pair = (o.i == o.j) & np.all(o.R == 0, axis=1)
+    elif getattr(sites, "radiation", "neutron") == "xray":  # X-ray form factors: one class per table entry
+        _, amp_site = np.unique(sites.xray_keys(), return_inverse=True)
+        amp_site = amp_site.ravel()
+        self_pair = np.zeros(len(o), bool)
     else:
         amp_site = np.zeros(n, int)
         self_pair = np.zeros(len(o), bool)
@@ -202,7 +207,9 @@ def forward(model, result, volume=None, h=None, widths=None, projection=None, ch
         shape = (len(h),)
     out = np.zeros(len(h))
 
-    operators = model.operators if model.operators is not None and len(model.operators) else [np.eye(3)]
+    from rmc_discord.pairs.twins import operator_weights
+
+    operators, fractions = operator_weights(model.operators)  # domain fractions of a twinned model
     thermal = model.spec.thermal
     s = result.refinement.scale
     for block, start in zip(model.blocks, result.offsets):
@@ -215,7 +222,7 @@ def forward(model, result, volume=None, h=None, widths=None, projection=None, ch
         U6 = _tensor_components(block.sites.U)
         dw_rep = [np.flatnonzero(dw_site == k)[0] for k in range(dw_site.max() + 1)]
         amp_rep = [np.flatnonzero(amp_site == k)[0] for k in range(amp_site.max() + 1)]
-        for W in operators:
+        for W, fraction in zip(operators, fractions):
             W = np.asarray(W, float)
             Q = model.structure.Q(h @ W)
             wq = weight(Q)  # (m, n_comp), the same for every group
@@ -224,6 +231,7 @@ def forward(model, result, volume=None, h=None, widths=None, projection=None, ch
             del Q6
             if block.amplitude is not None:
                 a, a2 = block.amplitude(np.linalg.norm(Q, axis=1), columns=amp_rep)
+            form = block.sites.form(np.linalg.norm(Q, axis=1), columns=amp_rep) if block.amplitude is None else None
             del Q
             d = block.orbits.d @ W.T  # (h W) . d = h . (W d)
             beta = bin_factor(d, widths, projection) if widths is not None else np.ones(len(d))
@@ -241,7 +249,9 @@ def forward(model, result, volume=None, h=None, widths=None, projection=None, ch
                     continue
                 if block.amplitude is not None:
                     acc *= a2[:, ai] if self_pair else a[:, ai] * a[:, aj]
-                out += acc * (s / len(operators))
+                elif form is not None:  # X-ray f(Q)/f(0) of the two sites
+                    acc *= form[:, ai] * form[:, aj]
+                out += acc * (s * fraction)
     if background and result.background is not None and len(result.refinement.background):
         for k in range(0, len(h), 500_000):
             out[k : k + 500_000] += result.background(h[k : k + 500_000]) @ result.refinement.background

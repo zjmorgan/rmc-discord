@@ -1,11 +1,18 @@
 """Refinement application: refine pair correlations against the observations."""
 
+import threading
 import time
 from dataclasses import dataclass
 
 import numpy as np
 
 from rmc_discord.gui.models.base_model import BaseModel, display_names
+
+
+def _domains(info):
+    """Twin domain rotations of a sample (their Bragg peaks are masked too), or None."""
+    twins = info.get("twins")
+    return [np.asarray(R, float) for R, _ in twins] if twins else None
 
 
 @dataclass
@@ -16,6 +23,7 @@ class Settings:
     knot_spacing: float = 0.5
     degree: int = 1
     ridge: float = 0.0
+    scale: float = None  # held fixed when set; refined otherwise
 
 
 class RefinementModel(BaseModel):
@@ -24,17 +32,19 @@ class RefinementModel(BaseModel):
         self.records = []
         self.running = False
         self.comparison = None
+        self._stop = threading.Event()
 
     def defaults(self):
         return Settings()
 
     def stop(self):
-        """Fits run to completion (they take seconds to minutes)."""
+        """Ask the running fit to stop: it ends at its next row tile or step (seconds) and returns ``None``."""
+        self._stop.set()
 
     # ------------------------------------------------------------------
 
     def fit(self, settings, progress=None):
-        """Refine the session's pair model against its observations."""
+        """Refine the session's pair model against its observations (``None`` if stopped)."""
         model, obs = self.session.model, self.session.sample
         if model is None or obs is None:
             raise ValueError("build the model and sample the data first")
@@ -49,16 +59,27 @@ class RefinementModel(BaseModel):
             if progress:
                 progress(f"Design columns: {100 * fraction:.0f}% of the observations.", int(15 + 75 * fraction))
 
-        stage("Preparing the refinement.")
-        fit = model.fit(obs, background=settings.background, spacing=settings.knot_spacing,
-                        degree=settings.degree, ridge=settings.ridge, progress=report, stage=stage)
+        from rmc_discord.pairs.workflow import FitCancelled
+
+        self._stop.clear()
+        self.running = True
+        try:
+            stage("Preparing the refinement.")
+            fit = model.fit(obs, background=settings.background, spacing=settings.knot_spacing,
+                            degree=settings.degree, ridge=settings.ridge, scale=settings.scale, progress=report, stage=stage,
+                            cancelled=self._stop.is_set)
+        except FitCancelled:
+            return None
+        finally:
+            self.running = False
         if progress:
             progress("Tabulating correlations.", 95)
         tables = model.tables(fit, display_names(self.session.crystal))
         record = dict(channels=", ".join(b.name for b in model.blocks if b.report), r_max=model.spec.r_max,
                       free=fit.refinement.rank, chi2_train=fit.chi2_train, chi2_test=fit.chi2_test,
                       n_train=fit.n_train, n_test=fit.n_test, seconds=time.time() - t,
-                      scale=fit.refinement.scale, ties=fit.ties, realizability=model.realizability(fit, tables))
+                      scale=fit.refinement.scale, scale_esd=fit.refinement.scale_esd,
+                      notes=list(fit.notes), ties=fit.ties, realizability=model.realizability(fit, tables))
         if progress:
             progress("Refined!", 100)
         return fit, tables, record
@@ -132,7 +153,7 @@ class RefinementModel(BaseModel):
         if radius > 0:
             from rmc_discord.pairs.selection import bragg_mask
 
-            keep &= ~bragg_mask(hkl, structure, radius)
+            keep &= ~bragg_mask(hkl, structure, radius, domains=_domains(info))
         return keep
 
     def _slab(self, normal, value, thickness):

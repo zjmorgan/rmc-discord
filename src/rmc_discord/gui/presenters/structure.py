@@ -45,6 +45,9 @@ class StructurePresenter(BasePresenter):
             channels, magnetic, r_max, cluster, restrict, difference = self.view.get_model_parameters()
         except ValueError as e:
             return self.update_status(str(e))
+        radiation = self.view.get_radiation()
+        if radiation == "xray":  # no magnetic scattering
+            magnetic, ions, moments, g, difference = None, {}, {}, {}, False
         if not magnetic and not (labels and any(channels.values())):
             return self.update_status("Check at least one disordered site and channel, or choose a magnetic model.")
         if not labels:
@@ -52,7 +55,7 @@ class StructurePresenter(BasePresenter):
         occupancies = self.view.get_occupancies()
         self.update_processing("Building the pair model.", 10)
         self.run_task(self.model.build_model, self.build_complete, cell, occupancies, labels, channels, magnetic,
-                      ions, moments, r_max, cluster, restrict, difference, g)
+                      ions, moments, r_max, cluster, restrict, difference, g, radiation)
 
     def build_complete(self, result):
         crystal, structure, model = result
@@ -62,6 +65,8 @@ class StructurePresenter(BasePresenter):
         session.set_model(model)
         self.view.set_sites(self.model.site_rows(), active)
         self.view.set_model_rows(self.model.model_rows())
+        forms = model.info.get("form_factors")
+        self.view.set_radiation_note("" if not forms else "f(Q): " + ", ".join(f"{k}: {v}" for k, v in forms.items()))
         self.redraw()
         self.update_complete(f"Model built: {model.n_coefficients} coefficients, {model.n_free} free.")
 

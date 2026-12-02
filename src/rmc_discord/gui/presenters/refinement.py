@@ -37,13 +37,16 @@ class RefinementPresenter(BasePresenter):
         self.run_task(self.model.fit, self.fit_complete, settings, finished=lambda: self.view.set_running(False))
 
     def fit_complete(self, result):
+        if result is None:
+            return self.update_complete("Stopped.")
         fit, tables, record = result
         self.model.set_fit(fit, tables, record)
         self.view.draw_records(self.model.records)
         self.view.set_fit_info(f"Train χ² {record['chi2_train']:.4g} on {record['n_train']:,}, held-out χ² "
                                f"{record['chi2_test']:.4g} on {record['n_test']:,} observations; rank {record['free']}"
                                + (f"; {record['ties']} indistinguishable orbits tied." if record["ties"] else ".")
-                               + self._realizability_note(record.get("realizability")))
+                               + self._realizability_note(record.get("realizability"))
+                               + "".join(f"\nWarning: {note}" for note in record.get("notes", ())))
         self.update_comparison()
         self.update_complete(f"Refined in {record['seconds']:.1f} s.")
 

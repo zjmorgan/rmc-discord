@@ -178,7 +178,7 @@ def _identity(neq, parameterization):
 
 
 def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10, relative=False,
-                  projected=False):
+                  projected=False, scale=None):
     r"""
     Refine from normal equations, as :func:`~rmc_discord.pairs.refine.refine`.
 
@@ -200,6 +200,14 @@ def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10
         ``neq`` holds the equations of the parameters, accumulated with
         ``transform=parameter_transform(parameterization)``; the result is
         the same as from the equations of all orbit coefficients.
+    scale : float, optional
+        Hold the scale factor ``s`` at this (positive) value instead of
+        refining it, when coefficients are fixed (``c0`` nonzero). The
+        scale rests on the fixed terms alone (e.g. the self term and the
+        exclusive pairs of a cluster); when a smooth background can mimic
+        them it is poorly determined and may even refine negative, which
+        flips the sign of every refined coefficient. A scale from another
+        source (Bragg peaks, a fit with a stiffer background) avoids that.
 
     Returns
     -------
@@ -220,11 +228,20 @@ def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10
             ridge = ridge * float(np.mean(np.diag(G)[offset : offset + k]))
         G[offset : offset + k, offset : offset + k] += ridge * np.eye(k)
 
+    held = scale is not None and has_scale
+    if scale is not None and not (np.isfinite(scale) and scale > 0):
+        raise ValueError(f"a fixed scale must be positive, got {scale}")
+    if held:  # p = (s, rest) with s fixed: G_rr rest = g_r - G_r0 s
+        g = g[1:] - G[1:, 0] * scale
+        G = G[1:, 1:]
     lam, V = np.linalg.eigh(G)
     lam_max = max(lam.max(), 0.0)
     keep = lam > (max(rcond, 1e-7) ** 2) * lam_max
     p = V[:, keep] @ ((V[:, keep].T @ g) / lam[keep])
     cov = (V[:, keep] / lam[keep]) @ V[:, keep].T
+    if held:
+        p = np.concatenate([[scale], p])
+        cov = np.pad(cov, ((1, 0), (1, 0)))
 
     q = M @ p
     chi2 = neq.chi2(q)  # data misfit only (ridge rows are not data)

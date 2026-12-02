@@ -46,6 +46,8 @@ from rmc_discord.pairs.design import (
     magnetic_amplitude,
     magnetic_design_matrix,
     size_effect_design_matrix,
+    structural_channels,
+    structural_design,
 )
 from rmc_discord.pairs.normal import NormalEquations, accumulate, held_out_chi2, parameter_transform, refine_normal
 from rmc_discord.pairs.output import to_correlations
@@ -53,6 +55,7 @@ from rmc_discord.pairs.refine import background_basis, radial_background_basis
 from rmc_discord.pairs.rules import find_clusters
 from rmc_discord.pairs.units import unit_pairs
 from rmc_discord.pairs.selection import coset_operators
+from rmc_discord.pairs.twins import domain_operators
 from rmc_discord.pairs.symmetry import (
     PairOrbits,
     coefficient_slots,
@@ -90,6 +93,10 @@ def _add_row(par, row, tol=1e-10):
         return None
     shift = -(row @ par.c0) / norm2 * rN
     return Parameterization(par.c0 + par.N @ shift, _complement(par.N, rN), par.residual)
+
+
+class FitCancelled(Exception):
+    """Raised by :meth:`PairModel.fit` when its ``cancelled`` callback returns true."""
 
 
 def _collinear(G, tol, chunk=2048):
@@ -163,6 +170,11 @@ class ModelSpec:
         Difference data: the magnetic self term cancels and is left out.
     thermal : bool
         Debye-Waller factors from the CIF ADPs.
+    radiation : {"neutron", "xray"}
+        Neutron scattering lengths, or X-ray form factors :math:`r_e
+        f(Q)` of the CIF type symbols (with their charges, e.g.
+        ``"Cr3+"``; International Tables C 6.1.1, the neutral atom when an
+        ion is not tabulated). No spin channel with X-rays.
     extra : tuple
         Extra Laue operators of the data (e.g. ``("y, x, z",)``).
     collapse : bool
@@ -206,6 +218,7 @@ class ModelSpec:
     g: dict = field(default_factory=dict)
     difference: bool = False
     thermal: bool = True
+    radiation: str = "neutron"
     extra: tuple = ()
     collapse: bool = True
     self_term: bool = True
@@ -270,6 +283,7 @@ class FitResult:
     offsets: list
     background: object
     ties: int = 0
+    notes: tuple = ()  # warnings about the refinement (e.g. an undetermined scale)
 
     def coefficients(self, name):
         """``(c, esd)`` of one channel."""
@@ -278,6 +292,30 @@ class FitResult:
                 sl = slice(start, start + block.n)
                 return self.refinement.c[sl], self.refinement.esd[sl]
         raise KeyError(name)
+
+
+def scale_notes(refinement, parameterization, fixed=None):
+    """
+    Warnings about the refined scale factor.
+
+    The scale is refined only when some coefficients are fixed (the self
+    term, the exclusive pairs of a cluster); it is then set by those terms
+    alone. Negative, it flips the sign of every refined coefficient; below
+    three esds, their size is undetermined. Both mean a smooth background
+    (or another term) reproduces what the fixed terms predict.
+    """
+    if fixed is not None or not np.any(parameterization.c0 != 0):
+        return ()
+    s, esd = refinement.scale, refinement.scale_esd
+    hint = ("the background absorbs the fixed terms (self term, exclusive pairs) that set it: use a stiffer "
+            "background (fewer knots, a low-degree polynomial) or hold the scale at a known value")
+    if s <= 0:
+        return (f"The scale refined negative (s = {s:.4g} ± {esd:.2g}), which flips the sign of every refined "
+                f"coefficient: {hint}.",)
+    if s < 3 * esd:
+        return (f"The scale is undetermined (s = {s:.4g} ± {esd:.2g}), and with it the size of the "
+                f"coefficients: {hint}.",)
+    return ()
 
 
 def group_means(groups, weights, c, esd, cov=None):
@@ -319,10 +357,16 @@ class PairModel:
     def __init__(self, structure, spec):
         self.structure = structure
         self.spec = spec
-        self.sites = structure.sites()
+        if spec.radiation not in ("neutron", "xray"):
+            raise ValueError(f"unknown radiation {spec.radiation!r} (neutron or xray)")
+        if spec.radiation == "xray" and spec.magnetic:
+            raise ValueError("no magnetic channel with X-rays")
+        self.sites = structure.sites(radiation=spec.radiation)
         labels = spec.active if spec.active is not None else self.sites.partial()
         self.blocks = []
-        self.info = {}
+        self.info = {"radiation": spec.radiation}
+        if spec.radiation == "xray":  # the form factor used for each site
+            self.info["form_factors"] = dict(zip(self.sites.label, self.sites.xray_keys()))
         if labels and (spec.occupancy or spec.size_effect or spec.displacement):
             self._structural(list(labels))
         if spec.magnetic:
@@ -389,8 +433,15 @@ class PairModel:
                 block.fast_design = lambda h, w, p, o: displacement_design_matrix(
                     h, orbits, tensors, active, st, widths=w, projection=p, operators=o, thermal=th, units=units)
             self.blocks.append(self._collapsed(block))
-            if th and s.self_term:
-                self.blocks.append(self._self_term(orbits, active, clusters))
+        joint = [b for b in self.blocks if b.orbits is orbits and b.name in ("occupancy", "size effect", "displacement")]
+        if len(joint) > 1:  # one pass for all of them: shared phases, Debye-Waller and unit structure factors
+            specs = structural_channels(orbits, st, occupancy=s.occupancy, vectors=vectors if s.size_effect else None,
+                                        tensors=tensors if s.displacement else None)
+            self._joint = (joint, lambda h, w, p, o, u: structural_design(h, orbits, active, st, specs, widths=w,
+                                                                        projection=p, operators=o, thermal=th,
+                                                                        units=u), units)
+        if s.displacement and th and s.self_term:
+            self.blocks.append(self._self_term(orbits, active, clusters))
 
     def _collapsed(self, block):
         """A vector or tensor block with coefficients on shared pair vectors collapsed (see ``collapse``)."""
@@ -511,8 +562,51 @@ class PairModel:
         (``ModelSpec.factor_units``): faster, but the columns are then
         valid only for coefficients satisfying the constraints.
         """
-        return np.hstack([(b.fast_design if factored and b.fast_design is not None else b.design)(
-            h, widths, projection, self.operators) for b in self.blocks])
+        return np.hstack(self._block_columns(h, widths, projection, factored))
+
+    def _block_columns(self, h, widths=None, projection=None, factored=False):
+        """Design columns of each block at ``h`` (the structural channels in one joint pass, ``_joint``)."""
+        out = {}
+        joint = getattr(self, "_joint", None)
+        if joint is not None:
+            blocks, design, units = joint
+            A = design(h, widths, projection, self.operators, units if factored else None)
+            start = 0
+            for b in blocks:
+                out[id(b)] = A[:, start : start + b.n]
+                start += b.n
+        return [out[id(b)] if id(b) in out else
+                (b.fast_design if factored and b.fast_design is not None else b.design)(h, widths, projection,
+                                                                                        self.operators)
+                for b in self.blocks]
+
+    def _projected_design(self, T, widths=None, projection=None, factored=False):
+        """
+        ``h -> design(h) @ T`` without the concatenated design.
+
+        Each block's columns are multiplied by its own rows of ``T``
+        (sparse when the constraints are block-sparse, as rigid-unit and
+        symmetry ties make them), so no copy of all columns is formed.
+        """
+        from scipy.sparse import csr_matrix
+
+        parts, start = [], 0
+        for b in self.blocks:
+            Tb = np.asarray(T[start : start + b.n], float)
+            start += b.n
+            if not np.any(Tb != 0):
+                parts.append(None)  # columns the parameters do not reach
+                continue
+            parts.append(csr_matrix(Tb) if np.count_nonzero(Tb) < 0.2 * Tb.size else Tb)
+
+        def projected(h):
+            X = np.zeros((len(h), T.shape[1]))
+            for A, Tb in zip(self._block_columns(h, widths, projection, factored), parts):
+                if Tb is not None:
+                    X += A @ Tb
+            return X
+
+        return projected
 
     def _check_factored(self, h, T, widths=None, projection=None, tol=1e-9):
         """
@@ -553,13 +647,19 @@ class PairModel:
         raise ValueError(f"unknown background {kind!r}")
 
     @staticmethod
-    def _accept_ties(block, raw, par, rows, tol=1e-8):
+    def _accept_ties(block, raw, par, rows, tol=1e-6):
         r"""
         Add the tie rows, in order, that each remove one free direction and keep every refinable orbit.
 
         A tie conflicting with existing ones (e.g. ``c_a = c_c`` by symmetry
         but ``rho != 1``) would force orbits to zero and is rejected; a row
         removing no direction is skipped.
+
+        The tie ratios come from the data (``identifiability_ties``), so a
+        cycle of ties among identical columns closes only to roundoff and
+        "zero" after many updates is ~1e-8 rather than 1e-16; the decisions
+        are therefore made at ``tol``, the scale of the collinearity
+        tolerance, relative to the quantities compared.
 
         The collapsed parameterization is :math:`N = N_\mathrm{raw} V`,
         :math:`V` an orthonormal basis of the row space of
@@ -574,7 +674,8 @@ class PairModel:
         each candidate costs one projection instead of a new collapse; the
         result is collapsed once at the end, as tying one row at a time.
         """
-        free = np.linalg.norm(par.N, axis=1) > 1e-8
+        norm0 = np.linalg.norm(par.N, axis=1)
+        free = norm0 > 1e-8
         N_raw = raw.N
         span = par.N
         orthonormal = lambda X: np.allclose(X.T @ X, np.eye(X.shape[1]), atol=1e-8)
@@ -587,23 +688,23 @@ class PairModel:
             nz = np.flatnonzero(row)
             v = row[nz] @ N_raw[nz]
             nv = np.linalg.norm(v)
-            if nv <= 1e-10 * np.linalg.norm(row[nz]):
+            if nv <= tol * np.linalg.norm(row[nz]):
                 continue  # the raw parameters already satisfy the tie
             # v (raw-parameter coordinates) lies in the row space of the collapse iff N_raw v lies in span(par.N)
             w = N_raw @ (v / nv)
             if np.linalg.norm(w - span @ (span.T @ w)) > tol:
                 continue  # the collapsed dimension would not drop by one
             rN = row[nz] @ span[nz]
-            if np.linalg.norm(rN) <= 1e-10 * np.linalg.norm(row[nz]):
-                continue
+            if np.linalg.norm(rN) <= tol * np.linalg.norm(row[nz]):
+                continue  # implied by the ties taken (to the tolerance)
             trial = _complement(span, rN)
-            if np.any(np.linalg.norm(trial[free], axis=1) <= 1e-8):
+            if np.any(np.linalg.norm(trial[free], axis=1) <= tol * norm0[free]):
                 continue  # the tie would force a refinable orbit to zero
             raw = _add_row(raw, row)
             N_raw, span, accepted = raw.N, trial, True
         return (raw, block.finish(raw)) if accepted else (raw, par)
 
-    def identifiability_ties(self, neq, tol=1e-6):
+    def identifiability_ties(self, neq, tol=1e-6, check=None):
         """
         Parameterizations with orbits of indistinguishable columns tied.
 
@@ -634,12 +735,17 @@ class PairModel:
         else:
             grams = list(neq)
         for b, G in zip(self.blocks, grams):
+            if check is not None:
+                check()
             if tol <= 0:
                 out.append(b.parameterization)
                 continue
             fixed = set() if b.fixed is None else set(np.asarray(b.fixed[0]).tolist())
             i, j, corr = _collinear(G, tol)
-            order = np.argsort(-np.abs(corr), kind="stable")
+            # strongest first, on correlations quantized far below the tolerance: identical columns (|corr| = 1 up
+            # to roundoff) are taken in index order, so the greedy choice does not depend on the roundoff
+            q = np.round((1 - np.abs(corr)) / (1e-3 * tol))
+            order = np.lexsort((j, i, q))
             par = b.parameterization
             if b.groups is None:
                 # ties restrict the block's own parameterization (rigid-unit rows, fixed or affine parts kept)
@@ -659,24 +765,22 @@ class PairModel:
             out.append(par)
         return out, n_ties
 
-    def _block_grams(self, h, sigma, widths, projection, budget=2e7):
+    def _block_grams(self, h, sigma, widths, projection, budget=2e7, check=None):
         """Weighted Gram matrices of each block's raw columns (no cross terms), in row tiles of ``budget`` entries."""
         grams = [np.zeros((b.n, b.n)) for b in self.blocks]
         n = sum(b.n for b in self.blocks)
         tile = max(64, int(budget // max(n, 1)))
         for start in range(0, len(h), tile):
+            if check is not None:
+                check()
             sl = slice(start, start + tile)
-            A = self.design(h[sl], widths, projection)
             w = 1.0 / np.asarray(sigma[sl], float) ** 2
-            at = 0
-            for b, G in zip(self.blocks, grams):
-                Ab = A[:, at : at + b.n]
+            for Ab, G in zip(self._block_columns(h[sl], widths, projection), grams):
                 G += Ab.T @ (Ab * w[:, None])
-                at += b.n
         return grams
 
     def fit(self, obs, background="radial", spacing=0.5, degree=1, ridge=0.0, tile=20000, progress=None,
-            collinear=1e-6, pilot=50000, seed=0, stage=None):
+            collinear=1e-6, pilot=50000, seed=0, stage=None, cancelled=None, scale=None):
         """
         Refine all channels against observations.
 
@@ -716,6 +820,15 @@ class PairModel:
             ``stage(message)`` as each step starts (pilot pass, ties,
             factored-unit check, main pass); ``progress`` covers the main
             pass only.
+        cancelled : callable, optional
+            Polled between row tiles and steps; when it returns true the
+            fit stops with :class:`FitCancelled` (within one tile).
+        scale : float, optional
+            Hold the scale factor at this positive value
+            (:func:`~rmc_discord.pairs.normal.refine_normal`). Refined by
+            default; a scale that is negative or below three esds is
+            reported in :attr:`FitResult.notes`, as it leaves the sign and
+            size of the coefficients undetermined.
 
         Returns
         -------
@@ -724,11 +837,19 @@ class PairModel:
         """
 
         B = self.background(obs, background, spacing, degree)
-        extra = obs.info.get("extra", self.spec.extra)
-        if extra:
-            self.operators = coset_operators(self.structure, extra)
+        twins = obs.info.get("twins")
+        if twins is not None:  # the domains of the sampled data (fractions included)
+            self.operators = domain_operators(twins)
+        else:
+            extra = obs.info.get("extra", self.spec.extra)
+            self.operators = coset_operators(self.structure, extra) if extra else None
+
+        def check():
+            if cancelled is not None and cancelled():
+                raise FitCancelled("the fit was stopped")
 
         def design(h):
+            check()
             if progress is not None:
                 design.done += len(h)
                 progress(design.done / len(obs))
@@ -742,46 +863,56 @@ class PairModel:
         if pilot is None or len(rows) <= pilot:
             # one pass: equations of all orbit coefficients
             train, test = accumulate(design, obs.h, obs.y, obs.sigma, B, split=obs.held, tile=tile)
-            parts, n_ties = self.identifiability_ties(train, collinear)
+            parts, n_ties = self.identifiability_ties(train, collinear, check)
             par = stack_parameterizations(*parts)
-            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True)
+            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True, scale=scale)
         else:
             if collinear > 0 and pilot > 0:
                 say(f"Column correlations on {pilot} pilot rows.")
                 pick = np.sort(np.random.default_rng(seed).choice(rows, pilot, replace=False))
-                grams = self._block_grams(obs.h[pick], obs.sigma[pick], obs.widths, obs.projection)
+                grams = self._block_grams(obs.h[pick], obs.sigma[pick], obs.widths, obs.projection, check=check)
                 say("Tying indistinguishable orbits.")
-                parts, n_ties = self.identifiability_ties(grams, collinear)
+                parts, n_ties = self.identifiability_ties(grams, collinear, check)
             else:
                 parts, n_ties = [b.parameterization for b in self.blocks], 0
             par = stack_parameterizations(*parts)
             T = parameter_transform(par)
             if any(b.fast_design is not None for b in self.blocks):
                 say("Checking the factored rigid units.")
-                check = rows[np.random.default_rng(seed + 1).choice(len(rows), min(256, len(rows)), replace=False)]
-                ok, bin_error, used = self._check_factored(obs.h[check], T, obs.widths, obs.projection)
+                probe = rows[np.random.default_rng(seed + 1).choice(len(rows), min(256, len(rows)), replace=False)]
+                ok, bin_error, used = self._check_factored(obs.h[probe], T, obs.widths, obs.projection)
                 self.info.update(factored_units=ok, factored_bin_error=bin_error)
                 if not ok:
                     import warnings
 
                     warnings.warn("factored rigid units disagree with the atom-pair sums; using the atom pairs")
                 design.factored = ok
-                if ok:  # columns no pair writes into drop out before the projection
+                if ok:  # columns no pair writes into (zero on every row)
                     self.info.update(design_columns=int(used.sum()))
-                    T = T[used]
-            pruned = (lambda h: design(h)[:, used]) if design.factored else design
-            if np.count_nonzero(T) < 0.2 * T.size:  # block-sparse constraints: A @ T costs nnz(T) per row
-                from scipy.sparse import csc_matrix
-
-                T = csc_matrix(T)
             say("Accumulating normal equations.")
-            train, test = accumulate(pruned, obs.h, obs.y, obs.sigma, B, split=obs.held, tile=tile, transform=T)
-            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True, projected=True)
+            projected = self._projected_design(T, obs.widths, obs.projection, design.factored)
+
+            def columns(h):
+                check()
+                if progress is not None:
+                    design.done += len(h)
+                    progress(design.done / len(obs))
+                return projected(h)
+
+            train, test = accumulate(columns, obs.h, obs.y, obs.sigma, B, split=obs.held, tile=tile)
+            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True, projected=True,
+                                       scale=scale)
         offsets = list(np.cumsum([0] + [b.n for b in self.blocks])[:-1])
         n_test = test.n_obs if test is not None else 0
+        notes = scale_notes(refinement, par, scale)
+        if notes:
+            import warnings
+
+            for note in notes:
+                warnings.warn(note)
         return FitResult(refinement, refinement.chi2 / max(1, train.n_obs),
                          held_out_chi2(refinement, test) if n_test else np.nan,
-                         train.n_obs, n_test, self.blocks, offsets, B, n_ties)
+                         train.n_obs, n_test, self.blocks, offsets, B, n_ties, notes)
 
     def predict(self, result, h, widths=None, projection=None):
         """Model intensity (with background) at ``h``."""

@@ -53,7 +53,7 @@ def test_base_widgets_not_shadowed(window):
         assert view.axes_box.text() == "Show Axes"
         assert view.recip_box.text() == "Toggle Reciprocal Lattice"
         assert view.proj_box.text() == "Enable Parallel Projection"
-        assert view.view_combo.itemText(0) == "[hkl]"
+        assert view.view_combo.itemText(0) == "[h,k,l]"
         assert view.save_button.text() == "Save Screenshot"
 
 
@@ -66,6 +66,10 @@ def test_structure_workflow(window):
     w.structure.load_cif(str(LEGACY_DATA / "Ba3Co2O6(CO3)0.6.cif"))
     assert w.session.crystal is not None and w.session.structure is not None
     assert sv.axes_show() and sv.plotter.renderer.axes_widget is not None  # the lattice compass is shown
+    a, c = w.session.crystal.cell[0], w.session.crystal.cell[2]
+    assert np.isclose(float(sv.volume_line.text().split()[0]), np.sqrt(3) / 2 * a**2 * c, rtol=1e-5)  # hexagonal
+    assert sv.symbol_line.text() == w.session.crystal.space_group.getHMSymbol()
+    assert sv.number_line.text() == str(w.session.crystal.space_group.getNumber())
     labels = [sv.site_table.item(i, 1).text() for i in range(sv.site_table.rowCount())]
     assert {"C1", "C2", "O7", "O8"} <= set(labels)
     assert w.workflow.item(1).flags() & Qt.ItemIsEnabled
@@ -138,6 +142,21 @@ def test_structure_workflow(window):
     assert sv.r_c_spin.isHidden()
     sv.per_axis_box.setChecked(True)
     assert not sv.r_c_spin.isHidden() and sv.r_c_spin.value() == 6.0
+    assert w.session.model.spec.radiation == "neutron" and sv.radiation_note.text() == ""
+    # X-rays: form factors, and no magnetic channel
+    sv.magnetic_combo.setCurrentIndex(1)
+    sv.radiation_combo.setCurrentIndex(1)
+    assert sv.get_radiation() == "xray" and sv.magnetic_combo.currentIndex() == 0
+    assert not sv.magnetic_box.isEnabled()
+    result = w.structure.model.build_model(sv.get_cell(), occupancies, sv.get_active_labels(), channels, None,
+                                           {}, {}, r_max, cluster, axis, False, None, "xray")
+    w.structure.build_complete(result)
+    assert w.session.model.spec.radiation == "xray" and sv.radiation_note.text().startswith("f(Q): ")
+    with pytest.raises(ValueError, match="X-rays"):
+        w.structure.model.build_model(sv.get_cell(), occupancies, sv.get_active_labels(), channels, "isotropic",
+                                      {}, {}, r_max, cluster, axis, False, None, "xray")
+    sv.radiation_combo.setCurrentIndex(0)
+    assert sv.magnetic_box.isEnabled()
     sv.r_c_spin.setValue(15.0)
     assert sv.get_range() == (6.0, 6.0, 15.0)
     result = w.structure.model.build_model(sv.get_cell(), occupancies, sv.get_active_labels(), channels, magnetic,
@@ -180,6 +199,7 @@ Ti1 Ti4+ 0 0 0 1 0.003
 O1 O2- 0.3302 0.125 0.125 1 0.005
 """
     import tempfile
+    from pathlib import Path
     from pathlib import Path
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -233,7 +253,7 @@ def test_magnetic_site_table(window):
 
 
 def test_data_slice_metric(window):
-    """Slices of a hexagonal [H,H,0]/[-K,K,0] projection have aspect 1/sqrt(3)."""
+    """Slices of a hexagonal [h,h,0]/[-k,k,0] projection have aspect 1/sqrt(3)."""
     from rmc_discord.data.volume import Volume
 
     w = window
@@ -244,7 +264,8 @@ def test_data_slice_metric(window):
     signal = np.random.default_rng(0).random((n, n, n))
     v = Volume(signal=signal, variance=signal, edges=edges, W=W)
     model.set_loaded(dict(data=v, norm=None, subtract=None, display=v, files={}))
-    assert model.axis_names() == ["[H,H,0]", "[-K,K,0]", "[0,0,L]"]
+    assert model.axis_names() == ["[h,h,0]", "[-k,k,0]", "[0,0,l]"]
+    assert model.axis_names_of(np.array([[1, 0, 0], [0, 0, 1], [0, 1, 0]])) == ["[h,0,0]", "[0,0,l]", "[0,k,0]"]
     image, ea, eb, axes, (skew, aspect) = model.slice(2, 0.0, 0.1)
     assert axes == (0, 1) and image.shape == (n, n)
     assert np.isclose(skew, 0, atol=1e-12)
@@ -257,6 +278,32 @@ def test_data_slice_metric(window):
     q = model.axis_vectors()
     assert np.allclose(planes[2][0][..., :] @ np.linalg.inv(q).T @ [0, 0, 1], v.centers[2][15])
     w.data_view.draw_planes(planes)
+
+    # a cut along (h,h,0), the first projection axis: the bins of that line, one per step
+    cut = model.cut((0, 0, 0), (1, 1, 0), 0.01)
+    assert len(cut["t"]) == n and np.all(cut["n"] == 1)
+    assert np.allclose(cut["t"], v.centers[0]) and np.allclose(cut["mean"], signal[:, n // 2, n // 2])
+    assert np.isclose(cut["length"], np.linalg.norm(2 * np.pi * model.crystal.B @ [1, 1, 0]))
+    assert np.allclose(cut["error"], np.sqrt(signal[:, n // 2, n // 2]))  # one bin: its own sigma
+    wide = model.cut((0, 0, 0), (1, 1, 0), 0.5, step=0.5, t_range=(-1, 1))
+    assert len(wide["t"]) == 4 and wide["n"].sum() > 4 * 3 and wide["chi2"] is not None
+    assert model.cut((0, 0, 5), (1, 1, 0), 0.01) is None  # outside the volume
+    from rmc_discord.gui.views.data import _cut_label
+
+    assert _cut_label((0, 0, 0), (1, 1, 0)) == "(h,h,0)" and _cut_label((1, 1, 0), (0, 0, 1)) == "(1,1,l)"
+    assert _cut_label((0, 0, 2), (1, -1, 0)) == "(h,-h,2)"
+    dv = w.data_view
+    dv.cut_direction_lines[1].setText("1")
+    dv.cut_radius_line.setText("0.3")
+    w.data.update_cut()
+    assert dv.cut_plot.fig.axes and dv.cut_plot.fig.axes[0].get_xlabel() == "(h,h,0) (r.l.u.)"
+    assert "χ²/N" in dv.cut_info.text()
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as d:
+        model.write_cut(wide, Path(d) / "cut.csv")
+        assert (Path(d) / "cut.csv").read_text().startswith("# cut (0,0,0) + t [1,1,0]")
 
 
 def synthetic_volume(model, rng):
@@ -281,6 +328,8 @@ def synthetic_volume(model, rng):
 def test_refinement_workflow(window):
     from qtpy.QtCore import Qt
 
+    from rmc_discord.pairs.selection import laue_operators
+
     w = window
     model = w.session.model
     assert model is not None, "runs after test_structure_workflow"
@@ -299,20 +348,67 @@ def test_refinement_workflow(window):
         parse_planes("l = 0")
     dv.planes_line.setText("l = 0.125 ± 0.01")  # the test volume's l centers are +/-0.125, +/-0.375, ...
     params = dv.get_sampling()
-    assert params[5] == "mean" and params[7] == 0.2 and params[8] == (((0.0, 0.0, 1.0), 0.125, 0.01),)
+    assert params[5] == "mean" and params[6] == 0.2 and params[7] == (((0.0, 0.0, 1.0), 0.125, 0.01),)
     excluded, summary_planes = dm.sample(*params)
     # the plane and its mirror image l = -0.125 (a Laue image) are both excluded
     assert summary_planes["planes"] > 0 and np.all(np.abs(np.abs(excluded.h[:, 2]) - 0.125) > 0.01)
     dv.planes_line.setText("")
     params = dv.get_sampling()
-    obs, summary = dm.sample(*params)
+
+    # symmetry operators and twin domains
+    n_laue = len(laue_operators(w.session.structure))
+    assert dv.symmetry_table.rowCount() == n_laue and all(dv.get_symmetry_checks())
+    assert dv.symmetry_table.item(0, 1).text() == "x, y, z" and dv.symmetry_table.item(0, 2).text() == "h, k, l"
+    assert dv.twin_condition_label.text() == "One domain: f1 = 1."
+    dv.add_twin_button.click()  # a second domain, -x, -y, z, with half the main domain's fraction
+    assert dv.get_twin_rows() == [("x, y, z", "0.5"), ("-x, -y, z", "0.5")]
+    assert not dv.twin_table.item(0, 3).flags() & Qt.ItemIsEditable  # f1 = 1 - f2
+    assert "f1 = 1 - f2 = 0.5" in dv.twin_condition_label.text()
+    assert dv.twin_table.item(1, 2).text() == "-h, -k, l"  # the reciprocal form is shown
+    rows, checks = w.data._symmetry_rows, dv.get_symmetry_checks()
+    assert all(r["valid"] for r in rows) and all(checks)  # equal fractions: the twin law merges too
+    dv.twin_table.item(1, 3).setText("1.5")  # the fractions must sum to 1
+    assert "sum to 1" in dv.twin_condition_label.text() and dv.get_twin_rows()[0][1] == "?"
+    dv.twin_table.item(1, 3).setText("0.3")  # unequal: only the structure's operators are symmetries
+    assert dv.get_twin_rows()[0][1] == "0.7"
+    rows, checks = w.data._symmetry_rows, dv.get_symmetry_checks()
+    assert checks == [r["source"] == "structure" for r in rows]
+    assert "operators merge bins" in dv.group_label.text()
+    dv.no_symmetry_button.click()
+    assert dv.get_symmetry_checks() == [True] + [False] * (len(rows) - 1)
+    assert dv.group_label.text().startswith("1 operators")
+    symmetry, twins = w.data.symmetry_and_twins()
+    assert len(symmetry) == 1 and np.allclose([f for _, f in twins], [0.7, 0.3])
+    dv.twin_table.item(1, 0).setText("-k, -h, l")  # h, k, l notation: the direct form is shown
+    assert dv.twin_table.item(1, 1).text() == "-y, -x, z"
+    dv.twin_table.item(1, 0).setText("nonsense")
+    assert dv.twin_table.item(1, 1).text() == "?"
+    with pytest.raises(ValueError, match="Domain 2"):
+        w.data.symmetry_and_twins()
+    dv.twin_table.setCurrentCell(1, 0)
+    dv.remove_twin_button.click()
+    assert len(dv.get_twin_rows()) == 1 and all(dv.get_symmetry_checks())
+    symmetry, twins = w.data.symmetry_and_twins()
+    assert len(symmetry) == n_laue and len(twins) == 1
+
+    obs, summary = dm.sample(*params, symmetry, twins)
+    assert dm.lattice_mismatch() == "", dm.lattice_mismatch()  # the CIF cell matches the data lattice
+    lattice, cell = dm.display.lattice, w.session.structure.cell
+    try:
+        dm.display.lattice = cell
+        assert dm.lattice_mismatch() == ""
+        dm.display.lattice = (cell[0], cell[1], cell[2] / 1.17, *cell[3:])
+        assert "by up to 17.0%" in dm.lattice_mismatch()
+    finally:
+        dm.display.lattice = lattice
+    assert summary["symmetry"] == n_laue and summary["domains"] == 1
     w.data.sample_complete((obs, summary))
     assert w.session.sample is obs and len(obs) < summary["bins"]  # equivalent bins merged
     assert dv.get_view()[0] == "observations"  # the 3-D view switches to what was sampled
     assert dv.get_background_scale() == 1.0
     dv.background_scale_line.setText("0.8")
     assert dv.get_background_scale() == 0.8
-    dv.background_scale_line.setText("1")
+    dv.background_scale_line.setText("1.0")
     layers = dm.cloud(masks=True, color="held out", max_points=100)
     assert len(layers[0]["points"]) == min(100, len(obs)) and set(np.unique(layers[0]["scalars"])) <= {0.0, 1.0}
     dv.show_combo.setCurrentIndex(0)  # back to the planes
@@ -333,14 +429,31 @@ def test_refinement_workflow(window):
     assert 0.5 < fit.chi2_test < 2.0
     assert "occupancy" in w.session.correlations
     assert w.workflow.item(2).toolTip() == "Done"
+    # Stop Process ends a running fit at its next check (here: as soon as it reports progress)
+    stopped = rm.fit(st, progress=lambda message, percent: rv.stop_process_button.click())
+    assert stopped is None and not rm.running
+    w.refinement.fit_complete(stopped)
+    assert rv.record_table.rowCount() == 1 and w.session.fit is fit
+    assert rm.fit(st) is not None  # the next fit starts afresh
     rv.compare_value_line.setText("0.125")
     rv.compare_thickness_line.setText("0.25")
     res = rm.compare_slice(2, 0.125, 0.25)
     assert res is not None and res["obs"].shape == res["calc"].shape
     assert np.nanmax(np.abs(res["residual"])) < 6
+    # the Bragg peaks of every twin domain of the sample are excluded from the comparison too
+    info = w.session.sample.info
+    grid = np.random.default_rng(0).uniform(-3, 3, (5000, 3))
+    plain = rm.selected(grid)
+    saved = info.get("twins")
+    try:
+        info["twins"] = ((np.eye(3).tolist(), 0.5), (np.diag([2.0, 1, 1]).tolist(), 0.5))  # peaks G R^-1 at half-integer h
+        twinned = rm.selected(grid)
+    finally:
+        info["twins"] = saved
+    assert np.all(plain >= twinned) and twinned.sum() < plain.sum()
 
 
-def test_correlations_and_recalculation(window):
+def test_correlations_and_recalculation(window, tmp_path_factory):
     w = window
     assert w.session.fit is not None, "runs after the refinement test"
     cv, cm = w.correlations_view, w.correlations.model
@@ -367,6 +480,68 @@ def test_correlations_and_recalculation(window):
     cv.l_line.setText("1")
     w.correlations.update_slice()
     assert cv.slice_plot.fig.axes
+    cv.color_scale_combo.setCurrentText("Arcsinh")  # weak correlations exaggerated, in the slice and the 3-D map
+    assert not cv.asinh_width_line.isHidden() and cv.get_color_scale() == 0.05
+    w.correlations.update_display()
+    from matplotlib.colors import AsinhNorm
+
+    assert isinstance(cv.slice_plot.fig.axes[0].collections[0].norm, AsinhNorm)
+    cv.color_scale_combo.setCurrentText("Linear")
+    assert cv.get_color_scale() is None and cv.asinh_width_line.isHidden()
+
+    # 1-D cuts along [001]: a line through the origin and the projection onto layers
+    line = cm.cut("All pairs", [0, 0, 1], [0, 0, 0], 0.1, 10, "line")
+    c_len = np.linalg.norm(A @ [0, 0, 1])
+    assert len(line["s"]) and np.all(line["rho"] <= 0.1) and np.all(np.abs(line["s"]) <= line["s_max"] + 1e-9)
+    assert np.isclose(line["length"], c_len) and np.allclose(line["x"] * c_len, line["s"])
+    wide = cm.cut("All pairs", [0, 0, 1], [0, 0, 0], 1.0, 10, "projection", group=0.05)
+    assert np.all(np.diff(wide["s"]) > 0.05) and wide["n"].sum() >= len(line["s"])
+    assert np.allclose(wide["mean"] * wide["n"], wide["value"] * wide["n_origin"])
+    full = cm.filtered("All pairs", 0, 10)  # the layer sum by brute force
+    r = full.r
+    s = r @ (A @ [0, 0, 1]) / c_len
+    on = (np.linalg.norm(r - np.outer(s, A @ [0, 0, 1] / c_len), axis=1) <= 1.0) & (np.abs(s) <= wide["s_max"])
+    k = np.argmin(np.abs(wide["s"] - s[on][0]))
+    layer = on & (np.abs(s - wide["s"][k]) < 0.05)
+    assert np.isclose(wide["value"][k], full.value[layer].sum() / wide["n_origin"])
+    t = np.arange(1, 9.0)
+    decay = cm.correlation_length(t, np.exp(-t / 2.5), [1e-3] * 8)
+    assert decay["xi"] == pytest.approx(2.5) and decay["kind"] == "monotonic"
+    s = np.arange(-12, 13.0)  # oscillating about zero, and alternating: all points count, signs included
+    wave = cm.correlation_length(s, 0.8 * np.exp(-np.abs(s) / 4) * np.cos(1.1 * np.abs(s) + 0.4), [1e-3] * 25)
+    assert wave["kind"] == "oscillating" and wave["xi"] == pytest.approx(4, rel=1e-4)
+    assert wave["q"] == pytest.approx(1.1, rel=1e-4) and wave["amplitude"] == pytest.approx(0.8, rel=1e-4)
+    stagger = cm.correlation_length(s, 0.5 * np.exp(-np.abs(s) / 3) * (-1.0) ** s, [1e-3] * 25)
+    assert stagger["kind"] == "alternating" and stagger["xi"] == pytest.approx(3) and stagger["b"] == 0
+    cv.cut_mode_combo.setCurrentIndex(1)  # projection keeps its own radius
+    assert cv.cut_radius_line.text() == "10" and not cv.cut_group_line.isHidden()
+    cv.cut_radius_line.setText("1")
+    cv.fold_box.setChecked(True)
+    cv.log_box.setChecked(True)
+    cv.fit_box.setChecked(True)
+    w.correlations.update_cut()
+    assert cv.cut_plot.fig.axes and "layers" in cv.cut_info.text()
+    cv.draw_cut(wide, "C", fit=wave)  # the fitted curve, both sides
+    lines = [h for h in cv.cut_plot.fig.axes[0].lines if h.get_linestyle() in ("-", "--") and h.get_color() == "k"]
+    assert len(lines) == 2 and "q = 1.1" in cv.cut_plot.fig.axes[0].get_legend().get_texts()[-1].get_text()
+    cv.draw_cut(wide, "C", fit=wave, curve=False, envelope=True)  # + and - envelopes, both sides
+    env = [h for h in cv.cut_plot.fig.axes[0].lines if h.get_linestyle() == "--"]
+    assert len(env) == 4 and np.isclose(max(h.get_ydata().max() for h in env), wave["amplitude"])
+    assert np.isclose(min(h.get_ydata().min() for h in env), -wave["amplitude"])
+    cv.cut_mode_combo.setCurrentIndex(0)
+    assert cv.cut_radius_line.text() == "0.1"
+    w.correlations.update_cut()
+    assert cv.cut_plot.fig.axes and "pair vectors" in cv.cut_info.text()
+    assert cv.cut_plot.fig.axes[0].get_xlabel() == "|s| along [0,0,z] (l.u.)"  # folded
+    from rmc_discord.gui.views.correlations import _direction_names
+
+    assert _direction_names([1, 0, 0], [1, 1, 0], normal=[0, 0, 1]) == ["[x,0,0]", "[y,y,0]"]
+    assert _direction_names([0, 1, 0], [0, 0, 1], normal=[1, 0, 0]) == ["[0,y,0]", "[0,0,z]"]
+    assert _direction_names([-1, 1, 0]) == ["[-x,x,0]"]
+    assert cv.slice_plot.fig.axes[0].get_title().startswith("(0,0,1)·[x,y,z] = 0")
+    out = tmp_path_factory.mktemp("cut") / "cut.csv"
+    cm.write_cut(wide, out)
+    assert out.read_text().startswith("# projection cut along [0,0,1]")
 
     rv = w.recalculation_view
     keys = [rv.quantity_combo.itemData(i) for i in range(rv.quantity_combo.count())]
@@ -434,7 +609,7 @@ def test_console_and_stop(window):
     assert view.console.isHidden()
     view.cons_box.setChecked(True)
 
-    window.refinement_view.stop_process_button.click()  # fits run to completion; stop is harmless
+    window.refinement_view.stop_process_button.click()  # nothing running: harmless
 
 
 def test_theme_and_view_controls(window):

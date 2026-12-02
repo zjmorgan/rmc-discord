@@ -60,6 +60,43 @@ class PlotWidget(QWidget):
         self.canvas.draw_idle()
 
 
+def minor_ticks(ax, x=True, y=True):
+    """Minor ticks on the linear or log axes of ``ax`` (or a colorbar), optionally only along one of them."""
+    from matplotlib.colorbar import Colorbar
+    from matplotlib.ticker import NullLocator
+
+    if isinstance(ax, Colorbar):
+        ax.minorticks_on()
+        return ax
+    ax.minorticks_on()
+    if not x:
+        ax.xaxis.set_minor_locator(NullLocator())
+    if not y:
+        ax.yaxis.set_minor_locator(NullLocator())
+    return ax
+
+
+def integer_ticks(ax, x=True, y=True, nbins=12):
+    """
+    Integer major ticks (r.l.u.) on ``ax`` where the view holds enough
+    integers, in steps of 1, 2, 5 or 10; otherwise matplotlib's default
+    steps (``MaxNLocator`` with ``integer=True`` falls back by itself), as
+    in NeuXtalViz.
+    """
+    from matplotlib.ticker import MaxNLocator
+
+    if x:
+        ax.xaxis.set_major_locator(MaxNLocator(nbins=nbins, integer=True, steps=[1, 2, 5, 10]))
+    if y:
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=nbins, integer=True, steps=[1, 2, 5, 10]))
+    return ax
+
+
+def colorbar(fig, mappable, **kwargs):
+    """``fig.colorbar`` with minor ticks."""
+    return minor_ticks(fig.colorbar(mappable, **kwargs))
+
+
 def metric_mesh(ax, image, edges_a, edges_b, skew, aspect, **kwargs):
     """
     pcolormesh in projection coordinates with the true reciprocal metric:
@@ -73,4 +110,7 @@ def metric_mesh(ax, image, edges_a, edges_b, skew, aspect, **kwargs):
     ax.set_xlim(min(xs), max(xs))
     ax.set_ylim(edges_b[0], edges_b[-1])
     ax.set_aspect(aspect)
+    integer_ticks(ax)  # integer r.l.u. where the range allows
+    if abs(skew) < 1e-9:  # orthogonal axes: the ticks hold everywhere (sheared ones only along b = 0)
+        minor_ticks(ax)
     return mesh, T

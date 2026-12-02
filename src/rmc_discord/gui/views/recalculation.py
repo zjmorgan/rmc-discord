@@ -17,7 +17,7 @@ from qtpy.QtWidgets import (
 COMPONENTS = {"Full model": "model", "Background": "background", "Occupancy": "occupancy",
               "Size effect": "size effect", "Displacement": "displacement", "Spin": "spin"}
 from rmc_discord.gui.views.base_view import BaseView, row, scalar_bar, set_icon, short
-from rmc_discord.gui.views.plots import CMAPS, LIMITS, PlotWidget, metric_mesh, norm
+from rmc_discord.gui.views.plots import CMAPS, LIMITS, PlotWidget, colorbar, metric_mesh, norm
 
 
 def _line(text, low=-1e4, high=1e4):
@@ -131,7 +131,7 @@ class RecalculationView(BaseView):
             if i == 0:
                 ax.set_ylabel(f"{names[res['axes'][1]]} (r.l.u.)")
             axes.append(ax)
-        fig.colorbar(mesh, ax=axes, shrink=0.7)
+        colorbar(fig, mesh, ax=axes, shrink=0.7)
         self.plot.draw()
 
     def draw_surface(self, res):

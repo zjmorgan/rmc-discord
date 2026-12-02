@@ -47,3 +47,14 @@ def test_volume_matches_design(tetragonal, name):
     assert np.allclose(fast, ref, rtol=0, atol=1e-8 * np.abs(ref).max())
     only = forward(model, fit, volume=vol, channels=[model.blocks[0].name], background=False)
     assert not np.allclose(only, fast)
+
+
+def test_twin_fractions_weight_the_forward_model(tetragonal):
+    from rmc_discord.pairs.twins import domain_operators
+
+    model, fit, obs = fitted(tetragonal, "structural", seed=2)
+    model.operators = domain_operators([(np.eye(3), 0.8), ([[0, 1, 0], [1, 0, 0], [0, 0, -1]], 0.2)])
+    h = np.random.default_rng(6).uniform(-4, 4, (300, 3))
+    ref = model.predict(fit, h, obs.widths, obs.projection)
+    fast = forward(model, fit, h=h, widths=obs.widths, projection=obs.projection, eps=1e-10)
+    assert np.allclose(fast, ref, rtol=0, atol=1e-8 * np.abs(ref).max())

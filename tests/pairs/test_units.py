@@ -100,3 +100,15 @@ def test_projected_tie_search_matches_sequential(carbonate_crystal):
         assert a.n_free == b.n_free
         # same subspace of coefficients
         assert np.allclose(a.N @ (a.N.T @ b.N), b.N, atol=1e-8)
+
+
+@pytest.mark.parametrize("factored", [False, True])
+def test_joint_structural_design_matches_separate_channels(carbonate_crystal, factored):
+    model = carbonate_model(carbonate_crystal, displacement=True)
+    assert model._joint is not None and len(model._joint[0]) == 3
+    h = np.random.default_rng(5).uniform(-3, 3, (200, 3))
+    widths, projection = np.full(3, 0.1), np.eye(3)
+    joint = model.design(h, widths, projection, factored=factored)
+    separate = np.hstack([(b.fast_design if factored and b.fast_design is not None else b.design)(
+        h, widths, projection, model.operators) for b in model.blocks])
+    assert np.allclose(joint, separate, rtol=1e-12, atol=1e-12 * np.abs(separate).max())

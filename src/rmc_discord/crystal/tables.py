@@ -124,6 +124,36 @@ def magnetic_form_factor(ion, Q, g=2.0):
     return j0 + (2 / g - 1) * j2
 
 
+#: Classical electron radius (fm): X-ray amplitudes r_e f in the units of neutron lengths.
+ELECTRON_RADIUS = 2.8179403262
+
+
+def xray_key(symbol):
+    """
+    Entry of the X-ray table for an ion or element label.
+
+    CIF spellings ``"Fe3+"``, ``"Fe+3"``, ``"Cl-"`` and ``"Cl1-"`` are
+    normalized to the table's ``"Fe3+"``, ``"Cl1-"``; an ion missing from
+    the table (e.g. ``"O2-"``) falls back to its neutral atom.
+
+    Returns
+    -------
+    key : str
+    """
+
+    el = element(symbol)
+    el = "H" if el in ("D", "T") else el  # hydrogen isotopes: the same electrons
+    rest = re.sub(r"^\d*[A-Z][a-z]?", "", symbol.strip())
+    m = re.fullmatch(r"(\d*)([+-])(\d*)", rest)
+    table = _table("x.csv")
+    if m:
+        n = m.group(1) or m.group(3) or "1"
+        key = f"{el}{int(n)}{m.group(2)}"
+        if key in table:
+            return key
+    return el
+
+
 def xray_form_factor(ion, Q):
     r"""
     X-ray atomic form factor.
@@ -149,7 +179,7 @@ def xray_form_factor(ion, Q):
     s2 = (np.asarray(Q, dtype=float) / (4 * np.pi)) ** 2
 
     table = _table("x.csv")
-    key = ion if ion in table else element(ion)
+    key = ion if ion in table else xray_key(ion)
     a1, b1, a2, b2, a3, b3, a4, b4, c = _coefficients("x.csv", key)
 
     return (

@@ -146,7 +146,7 @@ class StructureModel(BaseModel):
         return rows
 
     def build_model(self, cell, occupancies, labels, channels, magnetic, ions, moments, r_max, cluster_distance,
-                    restrict=(None, None), difference=False, g=None, progress=None):
+                    restrict=(None, None), difference=False, g=None, radiation="neutron", progress=None):
         """
         Crystal with the edited lattice and occupancies, and its pair model.
 
@@ -165,12 +165,16 @@ class StructureModel(BaseModel):
             ``(axis, plane)`` restricting displacement directions (either may be None).
         g : dict, optional
             ``{ion: g}`` Landé factors for the form factors (2 by default).
+        radiation : {"neutron", "xray"}
+            Scattering lengths or X-ray form factors (no magnetic channel).
         """
         if progress:
             progress("Building crystal.", 20)
         crystal = self.make_crystal(cell, occupancies)
         structure = Structure.from_crystal(crystal)
         mlabels, mixtures, by_ion = ([], {}, {})
+        if magnetic and radiation == "xray":
+            raise ValueError("X-rays have no magnetic channel")
         if magnetic:
             if not ions:
                 raise ValueError("check at least one magnetic site for a magnetic model")
@@ -180,7 +184,8 @@ class StructureModel(BaseModel):
                          displacement=channels.get("displacement", False), self_term=channels.get("self_term", False),
                          axis=restrict[0], plane=restrict[1],
                          magnetic=magnetic, magnetic_sites=mlabels, ions=mixtures, moments=by_ion,
-                         g={ion: v for ion, v in (g or {}).items() if ion in by_ion}, difference=difference)
+                         g={ion: v for ion, v in (g or {}).items() if ion in by_ion}, difference=difference,
+                         radiation=radiation)
         if progress:
             progress("Finding pair orbits and constraints.", 50)
         model = PairModel(structure, spec)

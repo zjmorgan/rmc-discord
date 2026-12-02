@@ -2,7 +2,8 @@
 
 import numpy as np
 import pyvista as pv
-from qtpy.QtGui import QDoubleValidator
+from qtpy.QtCore import Qt
+from qtpy.QtGui import QBrush, QColor, QDoubleValidator
 from qtpy.QtWidgets import (
     QSpinBox,
     QCheckBox,
@@ -10,18 +11,51 @@ from qtpy.QtWidgets import (
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from rmc_discord.gui.views.base_view import BaseView, row, scalar_bar, set_icon, short
-from rmc_discord.gui.views.plots import CMAPS, LIMITS, PlotWidget, color_limits, metric_mesh, norm
+from rmc_discord.gui.views.plots import (CMAPS, LIMITS, PlotWidget, color_limits, colorbar, integer_ticks, metric_mesh,
+                                         minor_ticks, norm)
 
 
+
+
+def _cut_label(origin, direction, letters="hkl"):
+    """Mantid-style name of the line ``origin + t direction``, e.g. ``(1,1,l)`` or ``(h,-h,2)``."""
+    d = np.asarray(direction, float)
+    letter = letters[int(np.flatnonzero(np.abs(d) > 1e-9)[0])]
+    parts = []
+    for o, c in zip(origin, d):
+        o_text = f"{o:g}" if abs(o) > 1e-9 else ""
+        if abs(c) < 1e-9:
+            parts.append(o_text or "0")
+            continue
+        term = letter if np.isclose(c, 1) else ("-" + letter if np.isclose(c, -1) else f"{c:g}{letter}")
+        parts.append(o_text + ("+" + term if o_text and not term.startswith("-") else term))
+    return "(" + ",".join(parts) + ")"
+
+
+TWIN_COLUMNS = ["Operator (x, y, z or h, k, l)", "x, y, z", "h, k, l", "Fraction"]
+SYMMETRY_COLUMNS = ["Use", "x, y, z", "h, k, l", "Source"]
+
+
+def _table(columns):
+    table = QTableWidget(0, len(columns))
+    table.setHorizontalHeaderLabels(columns)
+    table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+    table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+    table.verticalHeader().setVisible(False)
+    table.setAlternatingRowColors(True)
+    return table
 
 
 def _line(text, low=-1e6, high=1e6, decimals=5):
@@ -36,6 +70,8 @@ class DataView(BaseView):
         self.tab_widget = QTabWidget(self)
         self._init_load_tab()
         self._init_slice_tab()
+        self._init_cut_tab()
+        self._init_symmetry_tab()
         self.add_tools(self.tab_widget)
 
     def _init_load_tab(self):
@@ -68,9 +104,9 @@ class DataView(BaseView):
         self.background_combo.setToolTip("How a background without its own normalization is subtracted. Auto "
                                          "compares its scale with the data counts and the normalized data. With a "
                                          "background normalization, data/norm − bkg/bkg_norm is used.")
-        self.background_scale_line = short(_line("1", 0, 1e6), 70)
+        self.background_scale_line = short(_line("1.0", 0, 1e6), 70)
         self.background_scale_line.setToolTip("Factor c on the background, e.g. (data − c·bkg)/norm "
-                                              "(transmission or counting-time mismatch); 1 by default.")
+                                              "(transmission or counting-time mismatch); 1.0 by default.")
         grid.addLayout(row(QLabel("Background is:"), self.background_combo, QLabel("Background scale:"),
                            self.background_scale_line), 4, 0, 1, 3)
         grid.addWidget(self.data_info, 5, 0, 1, 2)
@@ -87,11 +123,9 @@ class DataView(BaseView):
                             QLabel("   Bragg radius:"), self.bragg_line, QLabel("Å⁻¹"), self.rings_box))
         self.merge_combo = QComboBox(self)
         self.merge_combo.addItems(["Mean of Equivalents", "One per Orbit (symmetrized data)", "None"])
-        self.extra_line = QLineEdit()
-        self.extra_line.setPlaceholderText("extra Laue operators, e.g. y, x, z")
-        self.extra_line.setToolTip("Data symmetry beyond the structure's (e.g. from merohedral twinning).")
-        rows.addLayout(row(QLabel("Merge:"), self.merge_combo, QLabel("Extra symmetry:"), self.extra_line,
-                            stretch=False))
+        self.symmetry_summary = QLabel("Load a CIF for the symmetry operators.")
+        self.symmetry_summary.setToolTip("Operators and twin domains are chosen on the Symmetry && Twins tab.")
+        rows.addLayout(row(QLabel("Merge:"), self.merge_combo, self.symmetry_summary, stretch=False))
         self.planes_line = QLineEdit()
         self.planes_line.setPlaceholderText("e.g. l = 0 ± 0.15; [1,1,0] = 2 ± 0.1 (r.l.u.)")
         self.planes_line.setToolTip("Exclude slabs |h·n − value| ≤ half width (and their symmetry equivalents), "
@@ -180,6 +214,290 @@ class DataView(BaseView):
         layout.addWidget(self.slice_plot, stretch=1)
         self.tab_widget.addTab(tab, "Slice")
 
+    def _init_cut_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        self.cut_origin_lines = [short(_line(v), 60) for v in ("0", "0", "0")]
+        self.cut_direction_lines = [short(_line(v), 60) for v in ("1", "0", "0")]
+        layout.addLayout(row(QLabel("Origin (h, k, l) = ("), *self.cut_origin_lines, QLabel(")"),
+                             QLabel("   Direction [h, k, l] = ["), *self.cut_direction_lines, QLabel("]")))
+        self.cut_min_line, self.cut_max_line = short(QLineEdit(""), 70), short(QLineEdit(""), 70)
+        for line in (self.cut_min_line, self.cut_max_line):
+            line.setPlaceholderText("auto")
+            line.setValidator(QDoubleValidator(-1e6, 1e6, 5, notation=QDoubleValidator.StandardNotation))
+        self.cut_radius_line = short(_line("0.05", 1e-5, 100), 70)
+        self.cut_radius_line.setToolTip("Bins whose centres are within this distance of the line (|Q| = 2π/d).")
+        self.cut_step_line = short(QLineEdit(""), 70)
+        self.cut_step_line.setPlaceholderText("auto")
+        self.cut_step_line.setValidator(QDoubleValidator(1e-6, 100, 6, notation=QDoubleValidator.StandardNotation))
+        self.cut_step_line.setToolTip("Step in t (r.l.u. of the direction); auto: the bin spacing along the line.")
+        layout.addLayout(row(QLabel("t from"), self.cut_min_line, QLabel("to"), self.cut_max_line,
+                             QLabel("   Radius"), self.cut_radius_line, QLabel("Å⁻¹   Step"), self.cut_step_line))
+        self.cut_log_box = QCheckBox("Log", self)
+        self.cut_bins_box = QCheckBox("Show bins", self)
+        self.cut_bins_box.setChecked(True)
+        self.cut_bins_box.setToolTip("Every bin in the cylinder (dots) behind the step means.")
+        self.cut_band_box = QCheckBox("± σ band", self)
+        self.cut_band_box.setToolTip("Mean ± the typical error of one bin (from the variance): the band the bins "
+                                     "should scatter in if the errors are right.")
+        self.cut_band_box.setChecked(True)
+        self.cut_csv_button = QPushButton("CSV", self)
+        set_icon(self.cut_csv_button, "file-csv")
+        layout.addLayout(row(self.cut_log_box, self.cut_bins_box, self.cut_band_box, self.cut_csv_button))
+        self.cut_info = QLabel("")
+        self.cut_info.setWordWrap(True)
+        layout.addWidget(self.cut_info)
+        self.cut_plot = PlotWidget(self)
+        layout.addWidget(self.cut_plot, stretch=1)
+        self.tab_widget.addTab(tab, "Cut")
+
+    def connect_cut(self, f):
+        for line in (*self.cut_origin_lines, *self.cut_direction_lines, self.cut_min_line, self.cut_max_line,
+                     self.cut_radius_line, self.cut_step_line):
+            line.editingFinished.connect(f)
+        for box in (self.cut_log_box, self.cut_bins_box, self.cut_band_box):
+            box.clicked.connect(f)
+
+    def connect_cut_csv(self, f):
+        self.cut_csv_button.clicked.connect(f)
+
+    def get_cut(self):
+        """``(origin, direction, radius, step, (t_min, t_max))`` or None for invalid entries; None for auto fields."""
+        lines = (*self.cut_origin_lines, *self.cut_direction_lines, self.cut_radius_line)
+        if not all(line.hasAcceptableInput() for line in lines):
+            return None
+        origin = [float(line.text()) for line in self.cut_origin_lines]
+        direction = [float(line.text()) for line in self.cut_direction_lines]
+        if not any(direction):
+            return None
+
+        def optional(line):
+            return float(line.text()) if line.text().strip() and line.hasAcceptableInput() else None
+
+        return (origin, direction, float(self.cut_radius_line.text()), optional(self.cut_step_line),
+                (optional(self.cut_min_line), optional(self.cut_max_line)))
+
+    def draw_cut(self, cut):
+        """Step means with errors, the bins behind them and the ±σ band; ``cut`` from ``DataModel.cut``."""
+        fig = self.cut_plot.fig
+        fig.clear()
+        ax = fig.add_subplot(111)
+        if cut is None:
+            self.cut_info.setText("The line misses the measured bins.")
+            self.cut_plot.draw()
+            return
+        log = self.cut_log_box.isChecked()
+        bins = cut["bins"]
+        if self.cut_bins_box.isChecked() and len(bins["t"]):
+            step = max(1, len(bins["t"]) // 50000)
+            ax.plot(bins["t"][::step], bins["I"][::step], ".", ms=2, color="0.6", alpha=0.5, zorder=1,
+                    label=f"bins ({len(bins['t']):,})")
+        tt, mean = cut["t"], cut["mean"]
+        gap = np.flatnonzero(np.diff(tt) > 1.5 * cut["step"]) + 1  # empty steps (e.g. the beam stop): no line across
+
+        def broken(*arrays):
+            return [np.insert(np.asarray(a, float), gap, np.nan) for a in arrays]
+
+        lower_err = cut["error"]
+        lower_one = cut["sigma"]
+        if log:  # keep the lower limits positive on a log scale
+            lower_err = np.minimum(lower_err, 0.9 * mean)
+            lower_one = np.minimum(lower_one, 0.9 * mean)
+        if self.cut_band_box.isChecked():
+            bt, lo, hi = broken(tt, mean - lower_one, mean + cut["sigma"])
+            ax.fill_between(bt, lo, hi, color="C0", alpha=0.2, lw=0, zorder=2, label="± σ of one bin")
+        ax.errorbar(tt, mean, yerr=[lower_err, cut["error"]], fmt="o", ms=3, capsize=1.5, color="C0", zorder=3,
+                    label="mean")
+        bt, bm = broken(tt, mean)
+        ax.plot(bt, bm, "-", lw=0.8, color="C0", zorder=3)
+        if log:
+            ax.set_yscale("log")
+        ax.set_xlabel(_cut_label(cut["origin"], cut["direction"]) + " (r.l.u.)")
+        ax.set_ylabel("Intensity")
+        L = cut["length"]
+        top = ax.secondary_xaxis("top", functions=(lambda v: v * L, lambda v: v / L))
+        top.set_xlabel("Q along the line (Å⁻¹)", fontsize=9)
+        integer_ticks(ax, y=False)  # integer r.l.u. along the line
+        minor_ticks(ax, y=not log)
+        top.minorticks_on()
+        ax.legend(fontsize=8)
+        self.cut_plot.draw()
+        chi2 = cut["chi2"]
+        text = (f"{int(cut['n'].sum()):,} bins within {cut['radius']:g} Å⁻¹ of the line, {len(cut['t'])} steps of "
+                f"{cut['step']:.4g}.")
+        if chi2 is not None:
+            text += (f" Scatter of the bins about their step means: χ²/N = {chi2:.3g} "
+                     f"(≈ 1 when the errors describe the fluctuations; > 1 underestimated errors or structure "
+                     f"within a step, < 1 overestimated).")
+        self.cut_info.setText(text)
+
+    def _init_symmetry_tab(self):
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+
+        twins_box = QGroupBox("Twin domains (operator of each domain and its volume fraction; fractions sum to 1)")
+        rows = QVBoxLayout(twins_box)
+        self.twin_table = _table(TWIN_COLUMNS)
+        self.twin_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.twin_table.setToolTip("The model is averaged over the domains with these fractions, and the Bragg "
+                                   "peaks of every domain are masked. Give a domain's operator on x, y, z "
+                                   "(direct) or on h, k, l (reciprocal, as Mantid's transformHKL); both "
+                                   "forms are shown. The fractions sum to 1: the main domain takes "
+                                   "1 minus the others.")
+        rows.addWidget(self.twin_table)
+        self.twin_condition_label = QLabel("")
+        self.twin_condition_label.setWordWrap(True)
+        rows.addWidget(self.twin_condition_label)
+        self.add_twin_button = QPushButton("Add Domain", self)
+        set_icon(self.add_twin_button, "plus")
+        self.remove_twin_button = QPushButton("Remove Domain", self)
+        set_icon(self.remove_twin_button, "minus")
+        rows.addLayout(row(self.add_twin_button, self.remove_twin_button, stretch=True))
+        layout.addWidget(twins_box, stretch=1)
+
+        symmetry_box = QGroupBox("Symmetry operators (checked operators merge equivalent bins)")
+        rows = QVBoxLayout(symmetry_box)
+        self.symmetry_table = _table(SYMMETRY_COLUMNS)
+        self.symmetry_table.setToolTip("Bins related by the checked operators (their group) are merged. Grey "
+                                       "rows are not symmetries of the twinned data with these fractions.")
+        rows.addWidget(self.symmetry_table)
+        self.all_symmetry_button = QPushButton("Check Valid", self)
+        self.no_symmetry_button = QPushButton("Identity Only", self)
+        self.group_label = QLabel("")
+        self.group_label.setWordWrap(True)
+        rows.addLayout(row(self.all_symmetry_button, self.no_symmetry_button))
+        rows.addWidget(self.group_label)
+        layout.addWidget(symmetry_box, stretch=2)
+        self.tab_widget.addTab(tab, "Symmetry && Twins")
+        self.set_twins([("x, y, z", 1.0)])
+
+    # symmetry and twins
+
+    def connect_twins(self, f):
+        self.twin_table.itemChanged.connect(lambda *_: f())
+        self.add_twin_button.clicked.connect(lambda: self._add_twin(f))
+        self.remove_twin_button.clicked.connect(lambda: self._remove_twin(f))
+
+    def connect_symmetry(self, f):
+        self.symmetry_table.itemChanged.connect(lambda *_: f())
+        self.all_symmetry_button.clicked.connect(lambda: (self._check_symmetry(valid_only=True), f()))
+        self.no_symmetry_button.clicked.connect(lambda: (self._check_symmetry(identity_only=True), f()))
+
+    def set_twins(self, twins):
+        """Rows ``(operator, fraction)``, the operator in x, y, z or h, k, l; the first is the main domain."""
+        table = self.twin_table
+        table.blockSignals(True)
+        table.setRowCount(len(twins))
+        for r, (op, fraction) in enumerate(twins):
+            item = QTableWidgetItem(op)
+            if r == 0:
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                item.setToolTip("The main domain.")
+            table.setItem(r, 0, item)
+            for c in (1, 2):
+                shown = QTableWidgetItem("")
+                shown.setFlags(shown.flags() & ~Qt.ItemIsEditable)
+                shown.setTextAlignment(Qt.AlignCenter)
+                table.setItem(r, c, shown)
+            item = QTableWidgetItem(fraction if isinstance(fraction, str) else f"{fraction:g}")
+            if r == 0:
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                item.setForeground(QBrush(QColor("gray")))
+                item.setToolTip("1 minus the fractions of the other domains.")
+            table.setItem(r, 3, item)
+        table.blockSignals(False)
+
+    def set_main_fraction(self, f):
+        """The main domain's fraction, ``1 - sum`` of the others (``None`` when they are unreadable)."""
+        table = self.twin_table
+        if table.rowCount() and table.item(0, 3) is not None:
+            table.blockSignals(True)
+            table.item(0, 3).setText("?" if f is None else f"{f:.4g}")
+            table.blockSignals(False)
+
+    def set_twin_condition(self, text, error=False):
+        self.twin_condition_label.setText(text)
+        self.twin_condition_label.setStyleSheet("color: red;" if error else "")
+
+    def set_twin_forms(self, forms):
+        """The parsed ``(x, y, z, h, k, l)`` forms of each domain (``None`` for an unreadable one)."""
+        table = self.twin_table
+        table.blockSignals(True)
+        for r, form in enumerate(forms[: table.rowCount()]):
+            xyz, hkl = form if form is not None else ("?", "?")
+            table.item(r, 1).setText(xyz)
+            table.item(r, 2).setText(hkl)
+        table.blockSignals(False)
+
+    def _add_twin(self, f):
+        rows = self.get_twin_rows()
+        default = "-x, -y, z" if len(rows) == 1 else "x, y, z"
+        try:  # half of what the main domain has left (0.5 for the first twin)
+            main = 1.0 - sum(float(fraction) for _, fraction in rows[1:])
+        except ValueError:
+            main = 0.0
+        self.set_twins(rows + [(default, f"{max(main, 0.0) / 2:.4g}")])
+        f()
+
+    def _remove_twin(self, f):
+        rows = self.get_twin_rows()
+        r = self.twin_table.currentRow()
+        if len(rows) > 1:
+            del rows[r if r > 0 else len(rows) - 1]
+            self.set_twins(rows)
+            f()
+
+    def get_twin_rows(self):
+        """``[(operator text, fraction text)]`` as entered."""
+        table = self.twin_table
+        return [tuple(table.item(r, c).text() if table.item(r, c) else "" for c in (0, 3))
+                for r in range(table.rowCount())]
+
+    def set_symmetry(self, rows):
+        """Rows of :func:`~rmc_discord.pairs.twins.symmetry_operators`; valid ones are checked."""
+        table = self.symmetry_table
+        table.blockSignals(True)
+        table.setRowCount(len(rows))
+        grey = QBrush(QColor("gray"))
+        for r, op in enumerate(rows):
+            use = QTableWidgetItem()
+            use.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            use.setCheckState(Qt.Checked if op["valid"] else Qt.Unchecked)
+            use.setData(Qt.UserRole, bool(op["valid"]))
+            table.setItem(r, 0, use)
+            for c, text in enumerate((op["xyz"], op["hkl"], op["source"]), start=1):
+                item = QTableWidgetItem(text)
+                item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                item.setTextAlignment(Qt.AlignCenter)
+                if not op["valid"]:
+                    item.setForeground(grey)
+                    item.setToolTip("Not a symmetry of the twinned data with these domain fractions.")
+                table.setItem(r, c, item)
+        table.blockSignals(False)
+
+    def _check_symmetry(self, valid_only=False, identity_only=False):
+        table = self.symmetry_table
+        table.blockSignals(True)
+        for r in range(table.rowCount()):
+            on = r == 0 if identity_only else bool(table.item(r, 0).data(Qt.UserRole))
+            table.item(r, 0).setCheckState(Qt.Checked if on else Qt.Unchecked)
+        table.blockSignals(False)
+
+    def get_symmetry_checks(self):
+        table = self.symmetry_table
+        return [table.item(r, 0).checkState() == Qt.Checked for r in range(table.rowCount())]
+
+    def set_symmetry_checks(self, checks):
+        table = self.symmetry_table
+        table.blockSignals(True)
+        for r, on in enumerate(checks[: table.rowCount()]):
+            table.item(r, 0).setCheckState(Qt.Checked if on else Qt.Unchecked)
+        table.blockSignals(False)
+
+    def set_group_info(self, text, summary):
+        self.group_label.setText(text)
+        self.symmetry_summary.setText(summary)
+
     # ------------------------------------------------------------------
 
     def connect_browse(self, f):
@@ -247,17 +565,19 @@ class DataView(BaseView):
         self.sample_info.setText(text)
 
     def get_sampling(self):
-        """|Q| range, Bragg radius, rings, error floor, merge mode, extra operators, held-out fraction, planes."""
+        """|Q| range, Bragg radius, rings, error floor, merge mode, held-out fraction, planes.
+
+        The symmetry operators and twin domains are added by the presenter.
+        """
         lines = [self.q_min_line, self.q_max_line, self.bragg_line, self.f_sys_line, self.held_line]
         if not all(line.hasAcceptableInput() for line in lines):
             return None
         merge = {0: "mean", 1: "first", 2: None}[self.merge_combo.currentIndex()]
-        extra = tuple(op.strip() for op in self.extra_line.text().split(";") if op.strip())
         from rmc_discord.gui.models.data import parse_planes
 
         planes = parse_planes(self.planes_line.text())  # ValueError for unreadable text
         return (float(self.q_min_line.text()), float(self.q_max_line.text()), float(self.bragg_line.text()),
-                self.rings_box.isChecked(), float(self.f_sys_line.text()), merge, extra,
+                self.rings_box.isChecked(), float(self.f_sys_line.text()), merge,
                 float(self.held_line.text()), planes)
 
     def get_slice(self):
@@ -294,7 +614,7 @@ class DataView(BaseView):
                                label=f"{key} mask ({len(p):,})")
             if any(len(p) for p in masked.values() if p is not None):
                 ax.legend(fontsize=7, loc="upper right")
-        fig.colorbar(mesh, ax=ax, shrink=0.8)
+        colorbar(fig, mesh, ax=ax, shrink=0.8)
         ax.set_xlabel(f"{labels[0]} (r.l.u.)")
         ax.set_ylabel(f"{labels[1]} (r.l.u.)")
         ax.set_title(title)

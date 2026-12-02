@@ -136,6 +136,16 @@ class StructureView(BaseView):
         tab = QWidget()
         layout = QVBoxLayout(tab)
 
+        self.radiation_combo = QComboBox(self)
+        self.radiation_combo.addItem("Neutron", "neutron")
+        self.radiation_combo.addItem("X-ray", "xray")
+        self.radiation_combo.setToolTip(
+            "Neutron scattering lengths, or X-ray form factors r_e f(Q) (International Tables C 6.1.1) of the\n"
+            "CIF type symbols with their charges (e.g. Cr3+, Cl-; the neutral atom when an ion is not\n"
+            "tabulated). X-rays have no magnetic channel.")
+        self.radiation_note = QLabel("")
+        layout.addLayout(row(QLabel("Radiation:"), self.radiation_combo, self.radiation_note, stretch=True))
+
         channel_box = QGroupBox("Correlations refined on the checked sites")
         rows = QVBoxLayout(channel_box)
         self.occupancy_box = QCheckBox("Occupancy", self)
@@ -153,7 +163,7 @@ class StructureView(BaseView):
         self.displacement_box.toggled.connect(self.self_term_box.setEnabled)
         rows.addLayout(row(self.occupancy_box, self.size_effect_box, self.displacement_box, self.self_term_box))
         self.restrict_combo = QComboBox(self)
-        self.restrict_combo.addItems(["Any direction", "Along axis [uvw]", "In plane (hkl)"])
+        self.restrict_combo.addItems(["Any direction", "Along axis [x, y, z]", "In plane (h, k, l)"])
         self.restrict_combo.setToolTip("Restrict size-effect and displacement directions (e.g. along a chain or "
                                        "within a layer); symmetry-equivalent pairs use the equivalent direction.")
         self.direction_line = QLineEdit()
@@ -191,6 +201,8 @@ class StructureView(BaseView):
         self.magnetic_note = QLabel("Load a CIF to list the possible magnetic sites.")
         rows.addWidget(self.magnetic_note)
         layout.addWidget(magnetic_box, stretch=1)
+        self.magnetic_box = magnetic_box
+        self.radiation_combo.currentIndexChanged.connect(self._radiation_changed)
 
         range_box = QGroupBox("Pairs")
         self.r_max_spin, self.r_b_spin, self.r_c_spin = (_range_spin(self) for _ in range(3))
@@ -390,6 +402,21 @@ class StructureView(BaseView):
             except ValueError:
                 pass
         return occ
+
+    def _radiation_changed(self, *args):
+        xray = self.get_radiation() == "xray"
+        if xray:
+            self.magnetic_combo.setCurrentIndex(0)  # None
+        self.magnetic_box.setEnabled(not xray)
+        self.magnetic_box.setTitle("Magnetic correlations" + (" (not with X-rays)" if xray else ""))
+
+    def get_radiation(self):
+        """``"neutron"`` or ``"xray"``."""
+        return self.radiation_combo.currentData()
+
+    def set_radiation_note(self, text):
+        """Form factors used, e.g. ``Cr1: Cr3+, Cl1: Cl1-``."""
+        self.radiation_note.setText(text)
 
     def get_model_parameters(self):
         """Channels, magnetic model, pair range, cluster distance, (axis, plane), difference flag."""

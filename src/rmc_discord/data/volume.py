@@ -258,3 +258,182 @@ def save(volume, filename):
     )
     SaveMD(name, Filename=str(filename))
     DeleteWorkspace(name)
+
+
+def placeholder_errors(signal, variance, tol=1e-12):
+    """
+    Whether the variance is a placeholder rather than an error estimate.
+
+    True when every measured bin has :math:`\\sigma^2 = I^2` (relative error
+    one, e.g. errors written as the signal itself) or :math:`\\sigma^2 = 0`.
+    """
+
+    signal, variance = np.asarray(signal, float), np.asarray(variance, float)
+    on = np.isfinite(signal) & np.isfinite(variance) & (signal != 0)
+    if not on.any():
+        return False
+    s, v = signal[on], variance[on]
+    return bool(np.all(v == 0) or np.all(np.abs(v - s**2) <= tol * s**2))
+
+
+def scatter_variance(signal, size=7, min_fraction=0.05):
+    """
+    Errors from the data's own scatter: a local variance for every bin.
+
+    For white noise the second difference along an axis,
+    :math:`d_2 = I_{i-1} - 2 I_i + I_{i+1}`, has mean square
+    :math:`6\\sigma^2`, while smooth (diffuse) intensity contributes
+    little. The variance of a bin is the mean of :math:`d_2^2 / 6` over the
+    three axes and over a ``size``-cubed box around it (unmeasured bins
+    left out), so it follows a noise level that varies across the volume
+    (e.g. growing with :math:`|\\mathbf{Q}|` in reconstructed X-ray data).
+    Sharp features (Bragg peaks, rods) inflate it near them; they are
+    masked in a refinement anyway.
+
+    Parameters
+    ----------
+    signal : ndarray
+        Intensity on a grid (NaN for unmeasured bins).
+    size : int, optional
+        Box edge (bins).
+    min_fraction : float, optional
+        Smallest fraction of the box with second differences; bins below
+        get NaN.
+
+    Returns
+    -------
+    variance : ndarray
+        NaN where the signal is NaN.
+    """
+
+    from scipy.ndimage import uniform_filter
+
+    S = np.asarray(signal, float)
+    total = np.zeros_like(S)
+    count = np.zeros_like(S)
+    for ax in range(S.ndim):
+        a = np.moveaxis(S, ax, 0)
+        d2 = np.full_like(a, np.nan)
+        d2[1:-1] = (a[:-2] - 2 * a[1:-1] + a[2:]) ** 2 / 6
+        d2 = np.moveaxis(d2, 0, ax)
+        ok = np.isfinite(d2)
+        total += np.where(ok, d2, 0.0)
+        count += ok
+    num = uniform_filter(total, size, mode="nearest")
+    den = uniform_filter(count, size, mode="nearest")
+    variance = np.where(den > min_fraction * S.ndim, num / np.maximum(den, 1e-12), np.nan)
+    variance[~np.isfinite(S)] = np.nan
+    return variance
+
+
+def inject_errors(filename, variance, note):
+    """
+    Write ``variance`` into the ``errors_squared`` of a ``SaveMD`` NeXus file, in place.
+
+    ``variance`` is in the file's array order (``signal`` dataset); the
+    ``note`` describing the error model is stored as an attribute of the
+    dataset.
+    """
+
+    import h5py
+
+    with h5py.File(filename, "r+") as f:
+        d = f["MDHistoWorkspace/data/errors_squared"]
+        if d.shape != np.shape(variance):
+            raise ValueError(f"variance shape {np.shape(variance)} is not the file's {d.shape}")
+        d[...] = variance
+        d.attrs["rmc_discord_error_model"] = note
+
+
+def bin_Q(volume, B, chunk=16):
+    r"""
+    :math:`|\mathbf{Q}|` (inverse Angstrom) of every bin centre.
+
+    Parameters
+    ----------
+    volume : Volume
+    B : ndarray, (3, 3)
+        Reciprocal basis with ``Q = 2 pi B h`` (e.g. ``Structure.B``).
+    chunk : int
+        Planes of the first axis per step.
+    """
+
+    c = volume.centers
+    out = np.empty(volume.shape)
+    M = 2 * np.pi * np.asarray(B, float) @ volume.W
+    k, l = np.meshgrid(c[1], c[2], indexing="ij")
+    for start in range(0, len(c[0]), chunk):
+        h = c[0][start : start + chunk]
+        u = np.stack(np.broadcast_arrays(h[:, None, None], k[None], l[None]), axis=-1)
+        out[start : start + len(h)] = np.linalg.norm(u @ M.T, axis=-1)
+    return out
+
+
+def radial_percentile(signal, Q, percentile=15.0, width=0.02, min_bins=200):
+    r"""
+    A :math:`|\mathbf{Q}|`-dependent background: a low percentile of the
+    measured bins in each shell.
+
+    In each shell of ``width`` the ``percentile`` of the finite bins is
+    taken (most of a shell is diffuse, so a low percentile sits under the
+    diffuse and well below the Bragg peaks); shells with fewer than
+    ``min_bins`` measured bins are skipped and interpolated over.
+
+    Returns
+    -------
+    q : ndarray
+        Shell centres (inverse Angstrom) of the kept shells.
+    value : ndarray
+        The percentile per shell.
+    error : ndarray
+        Its standard error, from the order-statistic density:
+        :math:`\sqrt{p(1-p)/n}\,(I_{p+\delta} - I_{p-\delta})/2\delta`
+        with :math:`\delta = 0.05`.
+    n : ndarray of int
+        Bins per shell.
+    """
+
+    s, Q = np.ravel(signal), np.ravel(Q)
+    ok = np.isfinite(s) & np.isfinite(Q)
+    s, Q = s[ok], Q[ok]
+    shell = np.floor(Q / width).astype(np.int64)
+    order = np.argsort(shell, kind="stable")
+    shell, s = shell[order], s[order]
+    ids, starts, counts = np.unique(shell, return_index=True, return_counts=True)
+    p, d = percentile / 100, 0.05
+    q, value, error, n = [], [], [], []
+    for i, a, m in zip(ids, starts, counts):
+        if m < min_bins:
+            continue
+        lo, mid, hi = np.percentile(s[a : a + m], [100 * max(p - d, 0), 100 * p, 100 * min(p + d, 1)])
+        q.append((i + 0.5) * width)
+        value.append(mid)
+        error.append(np.sqrt(p * (1 - p) / m) * (hi - lo) / (min(p + d, 1) - max(p - d, 0)))
+        n.append(m)
+    return np.array(q), np.array(value), np.array(error), np.array(n)
+
+
+def inject_signal(filename, signal, note, variance=None, attrs=None):
+    """
+    Write ``signal`` (and optionally ``variance``) into a ``SaveMD`` NeXus file, in place.
+
+    Arrays are in :func:`load` order (h, k, l); the file stores them
+    transposed (``axes = D2:D1:D0``). ``note`` and ``attrs`` (e.g. a
+    subtracted background curve) are stored as attributes of the
+    ``signal`` dataset.
+    """
+
+    import h5py
+
+    with h5py.File(filename, "r+") as f:
+        g = f["MDHistoWorkspace/data"]
+        d = g["signal"]
+        if d.shape != np.shape(signal)[::-1]:
+            raise ValueError(f"signal shape {np.shape(signal)} does not match the file's {d.shape[::-1]}")
+        d[...] = np.asarray(signal).T
+        d.attrs["rmc_discord_note"] = note
+        for k, v in (attrs or {}).items():
+            d.attrs[k] = v
+        if variance is not None:
+            e = g["errors_squared"]
+            e[...] = np.asarray(variance).T

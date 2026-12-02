@@ -47,7 +47,9 @@ class RecalculationModel(BaseModel):
             from rmc_discord.pairs.selection import bragg_mask
 
             near = np.zeros(len(y), bool)
-            near[ok] = bragg_mask(hkl[ok], s.structure, bragg)
+            twins = s.sample.info.get("twins") if s.sample is not None else None
+            domains = [np.asarray(R, float) for R, _ in twins] if twins else None  # the peaks of every twin domain
+            near[ok] = bragg_mask(hkl[ok], s.structure, bragg, domains=domains)
             ok &= ~near
         if not np.any(ok):
             raise ValueError("no data points in the plane after masking")

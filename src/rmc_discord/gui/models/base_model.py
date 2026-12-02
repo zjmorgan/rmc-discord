@@ -54,8 +54,11 @@ class BaseModel:
         return self.session.crystal
 
     def get_lattice_parameters(self):
+        """Cell, volume (Å³), space-group symbol and number."""
         if self.crystal is not None:
-            return self.crystal.cell
+            group = self.crystal.space_group
+            return (*self.crystal.cell, float(self.crystal.unit_cell.volume()), group.getHMSymbol(),
+                    int(group.getNumber()))
 
     def get_model_info(self):
         """Space group and a summary of the pair model (channels, range, orbits, coefficients)."""
@@ -82,10 +85,10 @@ class BaseModel:
         return T / np.linalg.norm(T, axis=0)
 
     def get_vector(self, axes_type, ind):
-        """Cartesian direction of Miller indices [hkl] or a lattice vector [uvw]."""
+        """Cartesian direction of Miller indices [h,k,l] or a lattice vector [x,y,z]."""
         if self.crystal is None:
             return None
-        if axes_type == "[hkl]":
+        if axes_type in ("[h,k,l]", "[hkl]"):
             return self.crystal.B @ ind
         return self.crystal.A @ ind
 

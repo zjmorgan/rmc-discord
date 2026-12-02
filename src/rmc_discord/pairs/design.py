@@ -2,6 +2,8 @@
 
 import numpy as np
 
+from rmc_discord.pairs.twins import operator_weights
+
 
 def _quadratic_components(Q):
     """Products ``Q_a Q_b`` for the six independent tensor components."""
@@ -30,6 +32,33 @@ BACKEND = "numba"
 """Default evaluation of design matrices: ``"numba"`` (fused, threaded) or ``"numpy"`` (reference)."""
 
 
+def _lattice_phases(orbits, pairs, tol=1e-12):
+    """
+    Pair vectors as lattice translations plus few site offsets, for the table kernels.
+
+    Returns ``(cls, R, offsets, rmin, rlen)`` with ``d = R + rmin +
+    offsets[cls]`` (``R`` shifted to start at zero), or ``None`` when the
+    orbits carry no translations or the offsets are not few.
+    """
+
+    R = getattr(orbits, "R", None)
+    if R is None or not len(pairs):
+        return None
+    R = np.asarray(R, float)[pairs]
+    if R.ndim != 2 or R.shape[1] != 3 or np.any(R != np.round(R)):
+        return None
+    delta = np.asarray(orbits.d, float)[pairs] - R
+    _, first, cls = np.unique(np.round(delta, 9), axis=0, return_index=True, return_inverse=True)
+    cls = cls.ravel()
+    offsets = delta[first]
+    if np.abs(delta - offsets[cls]).max() > tol or len(offsets) > max(64, len(pairs) // 4):
+        return None
+    R = R.astype(np.int64)
+    rmin = R.min(axis=0)
+    return (np.ascontiguousarray(cls, dtype=np.int64), np.ascontiguousarray(R - rmin),
+            np.ascontiguousarray(offsets), rmin.astype(float), (R.max(axis=0) - rmin + 1).astype(np.int64))
+
+
 def _fused(h, orbits, n_col, operators, widths, projection, weight, index, coef, features, factors,
            sine=False, self_pair=None, tile=65536, units=None, b=None):
     """
@@ -44,32 +73,87 @@ def _fused(h, orbits, n_col, operators, widths, projection, weight, index, coef,
     coefficients satisfying the unit constraints.
     """
 
-    from rmc_discord.pairs.kernels import accumulate_rows, accumulate_unit_rows
+    return _fused_channels(h, orbits, operators, widths, projection, weight, [(n_col, index, coef, features, sine)],
+                           factors, self_pair=self_pair, tile=tile, units=units, b=b)
+
+
+def _fused_channels(h, orbits, operators, widths, projection, weight, channels, factors, self_pair=None,
+                    tile=65536, units=None, b=None):
+    """
+    As :func:`_fused` for several channels on the same pairs, weights and site factors.
+
+    ``channels`` are ``(n_col, index, coef, features, sine)`` per channel;
+    the result has their columns side by side. With the table kernels the
+    phase of each pair and row, the site factors and the unit structure
+    factors are computed once for all channels.
+    """
+
+    from rmc_discord.pairs.kernels import (
+        accumulate_rows,
+        accumulate_rows_lattice,
+        accumulate_unit_rows,
+        accumulate_unit_rows_lattice,
+    )
 
     weight = np.broadcast_to(np.asarray(weight, dtype=float), (len(orbits),))
     explicit = np.arange(len(orbits)) if units is None else units.explicit
-    keep = explicit[(index[explicit] >= 0).any(1)]
-    full_index, full_coef = index, coef
+    any_slot = np.zeros(len(orbits), bool)
+    for _, index, _, _, _ in channels:
+        any_slot |= (np.asarray(index) >= 0).any(1)
+    keep = explicit[any_slot[explicit]]
+    rep = units.centre if units is not None else np.zeros(0, int)
+    lattice = _lattice_phases(orbits, np.concatenate([keep, rep]).astype(int))
+
+    # slots of all channels side by side, columns offset per channel
+    starts = np.cumsum([0] + [c[0] for c in channels])
+    n_total = int(starts[-1])
+    S = sum(np.asarray(c[1]).shape[1] for c in channels)
+    m_max = max(np.asarray(c[2]).shape[2] for c in channels)
+    full_index = np.full((len(orbits), S), -1, np.int64)
+    full_coef = np.zeros((len(orbits), S, m_max))
+    slot_sine = np.zeros(S, np.bool_)
+    slot_phi = np.zeros(S, np.int64)
+    slot_m = np.zeros(S, np.int64)
+    at, phi_at = 0, 0
+    for (n_col, index, coef, _, sine), c0 in zip(channels, starts):
+        index, coef = np.asarray(index), np.asarray(coef, float)
+        k = index.shape[1]
+        full_index[:, at : at + k] = np.where(index >= 0, index + c0, -1)
+        full_coef[:, at : at + k, : coef.shape[2]] = coef
+        slot_sine[at : at + k] = bool(sine)
+        slot_phi[at : at + k] = phi_at
+        slot_m[at : at + k] = coef.shape[2]
+        at += k
+        phi_at += coef.shape[2]
+
     d = np.ascontiguousarray(orbits.d[keep], dtype=float)
     si = np.ascontiguousarray(orbits.i[keep])
     sj = np.ascontiguousarray(orbits.j[keep])
     selfp = np.zeros(len(keep), bool) if self_pair is None else np.ascontiguousarray(self_pair[keep])
-    index = np.ascontiguousarray(index[keep])
-    coef = np.ascontiguousarray(coef[keep], dtype=float)
     weight = weight[keep]
     if units is not None:
-        rep = units.centre
         ud = np.ascontiguousarray(orbits.d[rep], dtype=float)
-        uindex = np.ascontiguousarray(full_index[rep])
-        ucoef = np.ascontiguousarray(full_coef[rep], dtype=float)
         ui, uj = np.ascontiguousarray(units.ui), np.ascontiguousarray(units.uj)
         b = np.asarray(b, dtype=float)
+    if lattice is not None:
+        cls, R, offsets, rmin, rlen = lattice
+        cls_e, R_e = np.ascontiguousarray(cls[: len(keep)]), np.ascontiguousarray(R[: len(keep)])
+        cls_u, R_u = np.ascontiguousarray(cls[len(keep) :]), np.ascontiguousarray(R[len(keep) :])
+        index_e, coef_e = np.ascontiguousarray(full_index[keep]), np.ascontiguousarray(full_coef[keep])
+        index_u, coef_u = np.ascontiguousarray(full_index[rep]), np.ascontiguousarray(full_coef[rep])
+    else:  # reference kernels, one channel at a time
+        per = []
+        for (n_col, index, coef, _, sine), c0 in zip(channels, starts):
+            index, coef = np.asarray(index), np.asarray(coef, float)
+            per.append((int(c0), int(c0) + n_col, bool(sine), np.ascontiguousarray(index[keep]),
+                        np.ascontiguousarray(coef[keep]), np.ascontiguousarray(index[rep]),
+                        np.ascontiguousarray(coef[rep])))
 
-    A = np.zeros((len(h), n_col))
-    for W in operators:
-        W = np.asarray(W, dtype=float)
+    A = np.zeros((len(h), n_total))
+    mats, fractions = operator_weights(operators)
+    for W, fraction in zip(mats, fractions):
         w = weight * bin_factor(d @ W.T, widths, projection) if widths is not None else weight
-        w = np.ascontiguousarray(w)
+        w = np.ascontiguousarray(w * fraction)  # the operator average, folded into the weights
         if units is not None:
             DW = ud @ W.T
             if widths is not None:
@@ -80,31 +164,100 @@ def _fused(h, orbits, n_col, operators, widths, projection, weight, index, coef,
                                for e in np.eye(3)], axis=1)
             else:
                 uw, ug = np.ones(len(rep)), np.zeros((len(rep), 3))
-            uw, ug = np.ascontiguousarray(uw, dtype=float), np.ascontiguousarray(ug, dtype=float)
+            uw = np.ascontiguousarray(uw * fraction, dtype=float)
+            ug = np.ascontiguousarray(ug * fraction, dtype=float)
         for start in range(0, len(h), tile):
             hw = np.ascontiguousarray(h[start : start + tile] @ W)
             f, fself = factors(hw)
             f = np.ascontiguousarray(f, dtype=float)
             fself = f if fself is None else np.ascontiguousarray(fself, dtype=float)
-            phi = np.ascontiguousarray(features(hw), dtype=float)
+            phis = [np.asarray(c[3](hw), dtype=float).reshape(len(hw), -1) for c in channels]
             out = A[start : start + tile]
-            if len(keep):
-                accumulate_rows(hw, d, w, si, sj, selfp, f, fself, sine, index, coef, phi, out)
+            parts = None
             if units is not None:
                 F, G = units.structure_factors(hw, b, f, W, moments=widths is not None)
-                accumulate_unit_rows(hw, ud, uw, ug, ui, uj, np.ascontiguousarray(F.real),
-                                     np.ascontiguousarray(F.imag), np.ascontiguousarray(G.real),
-                                     np.ascontiguousarray(G.imag), sine, uindex, ucoef, phi, out)
-    return A / len(operators)
+                parts = (np.ascontiguousarray(F.real), np.ascontiguousarray(F.imag), np.ascontiguousarray(G.real),
+                         np.ascontiguousarray(G.imag))
+            if lattice is not None:
+                phi = np.ascontiguousarray(np.hstack(phis))
+                if len(keep):
+                    accumulate_rows_lattice(hw, cls_e, R_e, offsets, rmin, rlen, w, si, sj, selfp, f, fself, index_e,
+                                            coef_e, phi, slot_sine, slot_phi, slot_m, out)
+                if parts is not None:
+                    accumulate_unit_rows_lattice(hw, cls_u, R_u, offsets, rmin, rlen, uw, ug, ui, uj, *parts,
+                                                 index_u, coef_u, phi, slot_sine, slot_phi, slot_m, out)
+                continue
+            for (c0, c1, sine, idx_e, cf_e, idx_u, cf_u), phi in zip(per, phis):
+                sub = np.zeros((len(hw), c1 - c0))
+                phi = np.ascontiguousarray(phi)
+                if len(keep):
+                    accumulate_rows(hw, d, w, si, sj, selfp, f, fself, sine, idx_e, cf_e, phi, sub)
+                if parts is not None:
+                    accumulate_unit_rows(hw, ud, uw, ug, ui, uj, *parts, sine, idx_u, cf_u, phi, sub)
+                out[:, c0:c1] += sub
+    return A
 
 
-def _thermal_factors(structure, U6, thermal):
-    """Per-row site factors ``exp(-Q^T U Q / 2)`` (or ones)."""
+def structural_channels(orbits, structure, occupancy=True, vectors=None, tensors=None):
+    """
+    Slot specifications of the occupancy, size-effect and displacement channels, for :func:`structural_design`.
+
+    The same columns as :func:`design_matrix`, :func:`size_effect_design_matrix`
+    and :func:`displacement_design_matrix` (computed once, e.g. when a model
+    is built).
+    """
+
+    from rmc_discord.pairs.symmetry import coefficient_slots, vector_slots
+
+    channels = []
+    if occupancy:
+        channels.append((orbits.n_orbits, orbits.orbit[:, None], np.ones((len(orbits), 1, 1)),
+                         lambda hw: np.ones((len(hw), 1)), False))
+    if vectors is not None:
+        index, value = vector_slots(vectors, len(orbits))
+        channels.append((len(vectors), index, value, structure.Q, True))
+    if tensors is not None:
+        index, value = coefficient_slots(tensors, len(orbits), (3, 3))
+        V6 = _tensor_components(value.reshape(-1, 3, 3)).reshape(value.shape[:2] + (6,))
+        channels.append((len(tensors), index, V6, lambda hw: _quadratic_components(structure.Q(hw)), False))
+    return channels
+
+
+def structural_design(h, orbits, sites, structure, channels, widths=None, projection=None, operators=None,
+                      thermal=True, units=None):
+    """
+    Columns of several structural channels (:func:`structural_channels`) in one pass, side by side.
+
+    Equal to the separate design matrices concatenated; each pair's phase,
+    the Debye-Waller factors and the unit structure factors are shared.
+    """
+
+    h = np.asarray(h, dtype=float).reshape(-1, 3)
+    b = np.asarray(sites.b)
+    if operators is None or len(operators) == 0:
+        operators = [np.eye(3)]
+    U6 = _tensor_components(sites.U)
+    return _fused_channels(h, orbits, operators, widths, projection, b[orbits.i] * b[orbits.j], channels,
+                           _thermal_factors(structure, U6, thermal, sites), units=units, b=b)
+
+
+def _thermal_factors(structure, U6, thermal, sites=None):
+    """
+    Per-row site factors ``exp(-Q^T U Q / 2)`` (or ones), times the X-ray
+    form ``f(Q)/f(0)`` of the sites when they carry one (:meth:`Sites.form`).
+    """
+
+    xray = sites is not None and getattr(sites, "radiation", "neutron") == "xray"
 
     def factors(hw):
-        if not thermal:
-            return np.ones((len(hw), len(U6))), None
-        return np.exp(-0.5 * _quadratic_components(structure.Q(hw)) @ U6.T), None
+        f = np.ones((len(hw), len(U6)))
+        if thermal or xray:
+            Q = structure.Q(hw)
+            if thermal:
+                f = np.exp(-0.5 * _quadratic_components(Q) @ U6.T)
+            if xray:
+                f = f * sites.form(np.linalg.norm(Q, axis=1))
+        return f, None
 
     return factors
 
@@ -294,18 +447,18 @@ def design_matrix(
     if operators is None or len(operators) == 0:
         operators = [np.eye(3)]
     U6 = _tensor_components(sites.U)
+    factors = _thermal_factors(structure, U6, thermal, sites)
     if (backend or BACKEND) == "numba":
         return _fused(h, orbits, orbits.n_orbits, operators, widths, projection, b[orbits.i] * b[orbits.j],
                       orbits.orbit[:, None], np.ones((len(orbits), 1, 1)), lambda hw: np.ones((len(hw), 1)),
-                      _thermal_factors(structure, U6, thermal), units=units, b=b)
+                      factors, units=units, b=b)
     tile = max(1, max_elements // max(1, len(orbits)))
 
     A = np.zeros((len(h), orbits.n_orbits))
-    for W in operators:
-        W = np.asarray(W, dtype=float)
+    for W, fraction in zip(*operator_weights(operators)):
         # (h W) . d = h . (W d): rotate the pair vectors
         d = orbits.d @ W.T
-        w = b[orbits.i] * b[orbits.j]
+        w = fraction * b[orbits.i] * b[orbits.j]
         if widths is not None:
             w = w * bin_factor(d, widths, projection)
         S = csr_matrix(
@@ -315,12 +468,10 @@ def design_matrix(
         for start in range(0, len(h), tile):
             hs = h[start : start + tile]
             X = np.cos(2 * np.pi * hs @ d.T)
-            if thermal:
-                Q6 = _quadratic_components(structure.Q(hs @ W))
-                dw = np.exp(-0.5 * Q6 @ U6.T)
-                X *= dw[:, orbits.i] * dw[:, orbits.j]
+            dw = factors(hs @ W)[0]
+            X *= dw[:, orbits.i] * dw[:, orbits.j]
             A[start : start + tile] += (S.T @ X.T).T
-    return A / len(operators)
+    return A
 
 
 def size_effect_design_matrix(
@@ -390,27 +541,25 @@ def size_effect_design_matrix(
         operators = [np.eye(3)]
     index, value = vector_slots(vectors, len(orbits))
     U6 = _tensor_components(sites.U)
+    factors = _thermal_factors(structure, U6, thermal, sites)
     if (backend or BACKEND) == "numba":
         return _fused(h, orbits, len(vectors), operators, widths, projection, b[orbits.i] * b[orbits.j],
-                      index, value, structure.Q, _thermal_factors(structure, U6, thermal), sine=True,
+                      index, value, structure.Q, _thermal_factors(structure, U6, thermal, sites), sine=True,
                       units=units, b=b)
     tile = max(1, max_elements // max(1, 3 * len(orbits)))
 
     A = np.zeros((len(h), len(vectors)))
-    for W in operators:
-        W = np.asarray(W, dtype=float)
+    for W, fraction in zip(*operator_weights(operators)):
         d_rot = orbits.d @ W.T  # (h W) . d = h . (W d)
-        w = b[orbits.i] * b[orbits.j]
+        w = fraction * b[orbits.i] * b[orbits.j]
         if widths is not None:
             w = w * bin_factor(d_rot, widths, projection)
         for start in range(0, len(h), tile):
             hs = h[start : start + tile]
             hw = hs @ W
             X = -np.sin(2 * np.pi * hw @ orbits.d.T) * w
-            if thermal:
-                Q6 = _quadratic_components(structure.Q(hw))
-                dw = np.exp(-0.5 * Q6 @ U6.T)
-                X *= dw[:, orbits.i] * dw[:, orbits.j]
+            dw = factors(hw)[0]
+            X *= dw[:, orbits.i] * dw[:, orbits.j]
             Q = structure.Q(hw)
             for s in range(index.shape[1]):
                 k = index[:, s]
@@ -421,7 +570,7 @@ def size_effect_design_matrix(
                     shape=(used.sum(), len(vectors)),
                 )
                 A[start : start + tile] += (S.T @ (X[:, used] * proj).T).T
-    return A / len(operators)
+    return A
 
 
 def displacement_design_matrix(
@@ -486,27 +635,26 @@ def displacement_design_matrix(
         operators = [np.eye(3)]
     index, value = coefficient_slots(tensors, len(orbits), (3, 3))
     U6 = _tensor_components(sites.U)
+    factors = _thermal_factors(structure, U6, thermal, sites)
     if (backend or BACKEND) == "numba":
         V6 = _tensor_components(value.reshape(-1, 3, 3)).reshape(value.shape[:2] + (6,))
         return _fused(h, orbits, len(tensors), operators, widths, projection, b[orbits.i] * b[orbits.j],
                       index, V6, lambda hw: _quadratic_components(structure.Q(hw)),
-                      _thermal_factors(structure, U6, thermal), units=units, b=b)
+                      factors, units=units, b=b)
     tile = max(1, max_elements // max(1, 6 * len(orbits)))
 
     A = np.zeros((len(h), len(tensors)))
-    for W in operators:
-        W = np.asarray(W, dtype=float)
+    for W, fraction in zip(*operator_weights(operators)):
         d_rot = orbits.d @ W.T
-        w = b[orbits.i] * b[orbits.j]
+        w = fraction * b[orbits.i] * b[orbits.j]
         if widths is not None:
             w = w * bin_factor(d_rot, widths, projection)
         for start in range(0, len(h), tile):
             hw = h[start : start + tile] @ W
             X = np.cos(2 * np.pi * hw @ orbits.d.T) * w
             Q6 = _quadratic_components(structure.Q(hw))
-            if thermal:
-                dw = np.exp(-0.5 * Q6 @ U6.T)
-                X *= dw[:, orbits.i] * dw[:, orbits.j]
+            dw = factors(hw)[0]
+            X *= dw[:, orbits.i] * dw[:, orbits.j]
             for s in range(index.shape[1]):
                 k = index[:, s]
                 used = k >= 0
@@ -516,7 +664,7 @@ def displacement_design_matrix(
                     shape=(used.sum(), len(tensors)),
                 )
                 A[start : start + tile] += (S.T @ (X[:, used] * proj).T).T
-    return A / len(operators)
+    return A
 
 
 def magnetic_amplitude(sites, ions, moments, g=None):
@@ -700,10 +848,9 @@ def magnetic_design_matrix(
                       self_pair=self_pair)
 
     A = np.zeros((len(h), n_col))
-    for W in operators:
-        W = np.asarray(W, dtype=float)
+    for W, fraction in zip(*operator_weights(operators)):
         d_rot = orbits.d @ W.T
-        beta = bin_factor(d_rot, widths, projection) if widths is not None else np.ones(len(orbits))
+        beta = fraction * (bin_factor(d_rot, widths, projection) if widths is not None else np.ones(len(orbits)))
         for start in range(0, len(h), tile):
             hw = h[start : start + tile] @ W
             Q = structure.Q(hw)
@@ -732,4 +879,4 @@ def magnetic_design_matrix(
                     shape=(used.sum(), n_col),
                 )
                 A[start : start + tile] += (S.T @ (X[:, used] * proj).T).T
-    return A / len(operators)
+    return A

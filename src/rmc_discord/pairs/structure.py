@@ -117,6 +117,13 @@ class Sites:
         Fractional coordinates in [0, 1).
     U : ndarray, (n, 3, 3)
         Cartesian displacement covariance in :math:`\mathring{\mathrm{A}}^2`.
+    ion : ndarray of str, (n,), optional
+        Type symbol with its charge (e.g. ``"Cr3+"``), for X-ray form
+        factors; the species by default.
+    radiation : {"neutron", "xray"}
+        Neutron lengths, or X-ray amplitudes :math:`r_e f(Q)`: then
+        :attr:`b` is :math:`r_e f(0)` and :meth:`form` the shape
+        :math:`f(Q)/f(0)` multiplying each site's Debye-Waller factor.
 
     """
 
@@ -125,6 +132,14 @@ class Sites:
     occupancy: np.ndarray
     x: np.ndarray
     U: np.ndarray
+    ion: np.ndarray = None
+    radiation: str = "neutron"
+
+    def __post_init__(self):
+        if self.ion is None:
+            self.ion = np.asarray(self.species)
+        if self.radiation not in ("neutron", "xray"):
+            raise ValueError(f"unknown radiation {self.radiation!r} (neutron or xray)")
 
     def __len__(self):
         return len(self.label)
@@ -155,6 +170,8 @@ class Sites:
             self.occupancy[mask],
             self.x[mask],
             self.U[mask],
+            np.asarray(self.ion)[mask],
+            self.radiation,
         )
 
     def partial(self, tol=1e-6):
@@ -165,12 +182,59 @@ class Sites:
 
     @property
     def b(self):
-        """Neutron scattering lengths in fm (real part; must be real)."""
+        """
+        Scattering amplitudes in fm at :math:`Q = 0`: neutron lengths
+        (real part; must be real), or :math:`r_e f(0)` for X-rays.
+        """
 
+        if self.radiation == "xray":
+            from rmc_discord.crystal.tables import ELECTRON_RADIUS, xray_form_factor
+
+            return np.array([ELECTRON_RADIUS * float(xray_form_factor(s, 0.0)) for s in self.ion])
         b = np.array([scattering_length(s) for s in self.species])
         if np.any(b.imag != 0):
             raise NotImplementedError("Complex scattering lengths")
         return b.real
+
+    def xray_keys(self):
+        """X-ray table entry of each position (:func:`~rmc_discord.crystal.tables.xray_key`)."""
+
+        from rmc_discord.crystal.tables import xray_key
+
+        return np.array([xray_key(s) for s in self.ion])
+
+    def form(self, Q, columns=None):
+        """
+        Q-dependent amplitude shape of each position, :math:`f(Q)/f(0)`.
+
+        Parameters
+        ----------
+        Q : array_like, (m,)
+            :math:`|\\mathbf{Q}|` in 1/A.
+        columns : array_like of int, optional
+            Positions (default all).
+
+        Returns
+        -------
+        form : ndarray, (m, n) or None
+            None for neutrons (no Q dependence).
+        """
+
+        if self.radiation != "xray":
+            return None
+        from rmc_discord.crystal.tables import xray_form_factor
+
+        Q = np.asarray(Q, float).ravel()
+        keys = self.xray_keys()
+        columns = np.arange(len(keys)) if columns is None else np.asarray(columns)
+        out = np.empty((len(Q), len(columns)))
+        cache = {}
+        for k, c in enumerate(columns):
+            key = keys[c]
+            if key not in cache:
+                cache[key] = xray_form_factor(key, Q) / float(xray_form_factor(key, 0.0))
+            out[:, k] = cache[key]
+        return out
 
 
 class Structure:
@@ -230,6 +294,7 @@ class Structure:
             {
                 "label": site.label,
                 "species": re.match(r"\d*[A-Z][a-z]?", site.symbol).group(),
+                "ion": site.symbol,
                 "occupancy": float(site.occupancy),
                 "x": np.asarray(site.xyz, float),
                 "U": crystal._U_cartesian(site),
@@ -317,6 +382,7 @@ class Structure:
                 {
                     "label": label,
                     "species": re.match(r"\d*[A-Z][a-z]?", types[i]).group(),
+                    "ion": types[i],
                     "occupancy": _value(occupancies[i]),
                     "x": np.array(x),
                     "V": V,
@@ -380,7 +446,7 @@ class Structure:
 
         return Structure(cell, self.operators, self.asymmetric, self.rotation)
 
-    def sites(self, tol=1e-4):
+    def sites(self, tol=1e-4, radiation="neutron"):
         """
         Expand the asymmetric unit to all positions in one unit cell.
 
@@ -388,6 +454,8 @@ class Structure:
         ----------
         tol : float, optional
             Fractional distance below which positions are merged.
+        radiation : {"neutron", "xray"}
+            Amplitudes of the positions (:class:`Sites`).
 
         Returns
         -------
@@ -396,7 +464,7 @@ class Structure:
         """
 
         Ainv = np.linalg.inv(self.A)
-        label, species, occupancy, x, U = [], [], [], [], []
+        label, species, occupancy, x, U, ion = [], [], [], [], [], []
         for site in self.asymmetric:
             V = Ainv @ site["U"] @ Ainv.T
             unique = []
@@ -410,6 +478,7 @@ class Structure:
                 unique.append(xp)
                 label.append(site["label"])
                 species.append(site["species"])
+                ion.append(site.get("ion", site["species"]))
                 occupancy.append(site["occupancy"])
                 x.append(xp)
                 U.append(self.A @ W @ V @ W.T @ self.A.T)
@@ -419,6 +488,8 @@ class Structure:
             np.array(occupancy),
             np.array(x),
             np.array(U),
+            np.array(ion),
+            radiation,
         )
 
     def Q(self, h):

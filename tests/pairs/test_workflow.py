@@ -273,3 +273,21 @@ def test_realizability_report(tetragonal):
     fit.refinement.c = fit.refinement.c * 50  # inflated correlations, as from a wrong scale
     inflated = model.realizability(fit)
     assert inflated["over"] > 0 and inflated["max"] > 1
+
+
+@pytest.mark.parametrize("after", [0, 3])
+def test_fit_can_be_cancelled(tetragonal, after):
+    from rmc_discord.pairs.workflow import FitCancelled
+
+    model = PairModel(tetragonal, ModelSpec(r_max=6.0, cluster_distance=1.0, size_effect=True))
+    obs, _ = synthetic(model, np.random.default_rng(3))
+    calls = []
+
+    def cancelled():
+        calls.append(1)
+        return len(calls) > after
+
+    with pytest.raises(FitCancelled):
+        model.fit(obs, background="polynomial", degree=1, pilot=100, tile=50, cancelled=cancelled)
+    assert len(calls) == after + 1
+    assert model.fit(obs, background="polynomial", degree=1, pilot=100, tile=50).chi2_test > 0

@@ -22,7 +22,7 @@ from qtpy.QtWidgets import (
 
 from rmc_discord.gui.models.refinement import Settings
 from rmc_discord.gui.views.base_view import BaseView, row, set_icon, short
-from rmc_discord.gui.views.plots import CMAPS, LIMITS, PlotWidget, color_limits, metric_mesh, norm
+from rmc_discord.gui.views.plots import CMAPS, LIMITS, PlotWidget, color_limits, colorbar, metric_mesh, minor_ticks, norm
 from rmc_discord.pairs.workflow import range_label
 
 BACKGROUNDS = {"Radial (|Q| hat functions)": "radial", "Polynomial in |Q|²": "polynomial", "None": None}
@@ -73,7 +73,15 @@ class RefinementView(BaseView):
                                    "(e.g. 1e-6 for nearly collinear orbits); 0 for none.")
         self.fit_button = QPushButton("Refine Correlations", self)
         set_icon(self.fit_button, "play")
-        rows.addLayout(row(QLabel("Relative ridge:"), self.ridge_line, end=self.fit_button))
+        self.scale_line = short(QLineEdit(""))
+        self.scale_line.setPlaceholderText("refined")
+        self.scale_line.setValidator(QDoubleValidator(1e-30, 1e30, 12, notation=QDoubleValidator.ScientificNotation))
+        self.scale_line.setToolTip("Scale factor of the model. Blank: refined, set by the fixed terms (self "
+                                   "term, exclusive pairs). If it refines negative or undetermined (the "
+                                   "background absorbs those terms), every coefficient's sign or size is "
+                                   "unreliable: enter a known positive scale to hold it.")
+        rows.addLayout(row(QLabel("Relative ridge:"), self.ridge_line, QLabel("Scale:"), self.scale_line,
+                           end=self.fit_button))
         self.fit_info = QLabel("")
         self.fit_info.setWordWrap(True)
         rows.addWidget(self.fit_info)
@@ -170,7 +178,7 @@ class RefinementView(BaseView):
         for k, (name, image, cm, nm) in enumerate(panels):
             ax = fig.add_subplot(1, 3, k + 1)
             mesh, _ = metric_mesh(ax, image, ea, eb, *out["transform"], cmap=cm, norm=nm, rasterized=True)
-            fig.colorbar(mesh, ax=ax, shrink=0.7, location="bottom")
+            colorbar(fig, mesh, ax=ax, shrink=0.7, location="bottom")
             ax.set_title(name, fontsize=10)
             ax.set_xlabel(f"{names[0]} (r.l.u.)")
             if k == 0:
@@ -193,14 +201,18 @@ class RefinementView(BaseView):
         self.knot_line.setText(f"{st.knot_spacing:g}")
         self.degree_line.setText(str(st.degree))
         self.ridge_line.setText(f"{st.ridge:g}")
+        self.scale_line.setText("" if st.scale is None else f"{st.scale:g}")
 
     def get_settings(self):
         lines = (self.knot_line, self.degree_line, self.ridge_line)
         if not all(line.hasAcceptableInput() for line in lines):
             return None
+        text = self.scale_line.text().strip()
+        if text and not self.scale_line.hasAcceptableInput():
+            return None
         return Settings(background=BACKGROUNDS[self.background_combo.currentText()],
                         knot_spacing=float(self.knot_line.text()), degree=int(self.degree_line.text()),
-                        ridge=float(self.ridge_line.text()))
+                        ridge=float(self.ridge_line.text()), scale=float(text) if text else None)
 
     def set_fit_info(self, text):
         self.fit_info.setText(text)
@@ -220,6 +232,7 @@ class RefinementView(BaseView):
             from matplotlib.ticker import MaxNLocator
 
             ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+            minor_ticks(ax, x=False)  # fits are integers
             ax.legend(loc="upper right", fontsize=8)
         ax.set_xlabel("fit")
         if records:

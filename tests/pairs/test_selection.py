@@ -45,6 +45,18 @@ def test_bragg_mask(fcc):
     assert bragg_mask(h, fcc, r).tolist() == [True, False, False]
 
 
+def test_bragg_mask_of_obverse_reverse_twin():
+    # R-3 (hexagonal axes): obverse reflections -h + k + l = 3n; the twin law 2z adds the reverse ones
+    three = np.array([[0, -1, 0], [1, -1, 0], [0, 0, 1]], float)
+    rotations = [np.linalg.matrix_power(three, n) * s for n in range(3) for s in (1, -1)]
+    centring = [(0, 0, 0), (2 / 3, 1 / 3, 1 / 3), (1 / 3, 2 / 3, 2 / 3)]
+    r3 = Structure((6.0, 6.0, 20.0, 90, 90, 120), [(W, np.array(t)) for W in rotations for t in centring], [])
+    h = np.array([[1.0, 0, 1], [-1, 0, 1], [1, 0, 0], [0, 0, 3]])
+    assert bragg_mask(h, r3, 0.02).tolist() == [True, False, False, True]
+    assert bragg_mask(h, r3, 0.02, extra=["-x, -y, z"]).tolist() == [True, True, False, True]
+    assert len(laue_operators(r3, ["-x, -y, z"])) == 12  # -3 -> 6/m
+
+
 def test_satellites_of_x_point(fcc):
     r = 0.03
     h = np.array([[1, 0, 0], [0, 3, 0], [1, 1, 0], [1, 1, 1], [0.5, 0, 0]])

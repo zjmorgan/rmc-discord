@@ -161,9 +161,16 @@ def _nearest_allowed(r, structure):
     return candidates[np.arange(len(r)), k], dist[np.arange(len(r)), k]
 
 
-def bragg_mask(h, structure, radius):
+def bragg_mask(h, structure, radius, extra=(), domains=None):
     """
     Positions within ``radius`` (inverse Angstrom) of allowed Bragg peaks.
+
+    With ``extra`` rotations (twin laws), the peaks of every domain are
+    excluded: ``G`` such that ``G @ W`` is allowed for some rotation ``W``
+    of the enlarged Laue group (e.g. both the obverse and the reverse
+    reflections of a rhombohedral twin). ``domains`` gives the twin
+    rotations ``R_t`` explicitly instead: the peaks ``G R_t^{-1}`` of
+    each domain, any (also non-integer) twin law.
 
     Parameters
     ----------
@@ -185,9 +192,16 @@ def bragg_mask(h, structure, radius):
     if not len(h):
         return np.zeros(0, bool)
     # allowed reflections around the data, searched in Cartesian Q (exact nearest peak)
-    lo, hi = np.floor(h.min(0)) - 1, np.ceil(h.max(0)) + 1
-    G = np.array(np.meshgrid(*[np.arange(a, b + 1) for a, b in zip(lo, hi)], indexing="ij")).reshape(3, -1).T
-    G = G[is_allowed(G, structure)]
+    if domains is None:
+        domains = laue_operators(structure, extra) if len(extra) else [np.eye(3)]
+    peaks = []
+    for R in domains:
+        R = np.asarray(R, float)
+        hr = h @ R  # the domain's own indices
+        lo, hi = np.floor(hr.min(0)) - 1, np.ceil(hr.max(0)) + 1
+        G = np.array(np.meshgrid(*[np.arange(a, b + 1) for a, b in zip(lo, hi)], indexing="ij")).reshape(3, -1).T
+        peaks.append(G[is_allowed(G, structure)] @ np.linalg.inv(R))
+    G = np.unique(np.round(np.concatenate(peaks), 8), axis=0)
     dist, _ = cKDTree(structure.Q(G)).query(structure.Q(h), distance_upper_bound=radius, workers=-1)
     return dist < radius
 
@@ -441,7 +455,7 @@ def select(
     )
 
 
-def canonical(h, structure, decimals=6, extra=()):
+def canonical(h, structure, decimals=6, extra=(), operators=None):
     """
     Canonical Laue-equivalent of each position.
 
@@ -458,6 +472,9 @@ def canonical(h, structure, decimals=6, extra=()):
     extra : sequence, optional
         Additional rotations of the data symmetry, as for
         :func:`laue_operators`.
+    operators : ndarray, (g, 3, 3), optional
+        The group explicitly (a closed set including the identity),
+        instead of the Laue group and ``extra``.
 
     Returns
     -------
@@ -465,7 +482,7 @@ def canonical(h, structure, decimals=6, extra=()):
 
     """
 
-    W = laue_operators(structure, extra).astype(float)
+    W = laue_operators(structure, extra).astype(float) if operators is None else np.asarray(operators, float)
     h = np.asarray(h, dtype=float)
     best = None
     for w in W:  # running lexicographic maximum, one image at a time
@@ -479,7 +496,7 @@ def canonical(h, structure, decimals=6, extra=()):
     return best
 
 
-def in_fundamental_domain(h, structure, extra=(), decimals=6):
+def in_fundamental_domain(h, structure, extra=(), decimals=6, operators=None):
     """
     Positions lying in the Laue fundamental domain.
 
@@ -495,6 +512,9 @@ def in_fundamental_domain(h, structure, extra=(), decimals=6):
     structure : Structure
     extra : sequence, optional
         Additional rotations of the data symmetry.
+    operators : ndarray, (g, 3, 3), optional
+        The merging group explicitly (``h @ W``), instead of the Laue
+        group and ``extra``.
     decimals : int, optional
         Rounding used to compare images.
 
@@ -505,7 +525,7 @@ def in_fundamental_domain(h, structure, extra=(), decimals=6):
     """
 
     h = np.asarray(h, dtype=float)
-    rep = canonical(h, structure, decimals, extra)
+    rep = canonical(h, structure, decimals, extra, operators)
     return np.all(np.isclose(rep, np.round(h, decimals)), axis=1)
 
 
