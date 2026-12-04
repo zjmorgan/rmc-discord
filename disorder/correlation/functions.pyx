@@ -8,7 +8,7 @@ from cython.parallel import prange
 
 cimport cython
 
-from libc.math cimport sqrt, fabs
+from libc.math cimport sqrt, fabs, isfinite, NAN
 
 from disorder.material import crystal, symmetry
 
@@ -22,6 +22,21 @@ cdef bint iszero(double a) nogil:
 
     return fabs(a) <= atol
 
+cdef double vector_self_correlation(double[::1] sx, double[::1] sy,
+                                    double[::1] sz):
+    """A unit direction has self correlation one if any direction exists."""
+    cdef Py_ssize_t i
+    cdef double norm
+    for i in range(sx.shape[0]):
+        norm = sqrt(sx[i]*sx[i] + sy[i]*sy[i] + sz[i]*sz[i])
+        if isfinite(norm) and not iszero(norm):
+            return 1.0
+    return NAN
+
+def _wrap_separation(delta, period):
+    """Wrap a fractional component by its physical supercell period."""
+    return delta - period*np.rint(delta/period)
+
 def vector_correlation(double [::1] Sx,
                        double [::1] Sy,
                        double [::1] Sz,
@@ -32,7 +47,7 @@ def vector_correlation(double [::1] Sx,
     cdef Py_ssize_t N = counts.shape[0]
 
     C_corr_np = np.zeros(N+1)
-    C_corr_np[N] = 1
+    C_corr_np[N] = vector_self_correlation(Sx, Sy, Sz)
 
     cdef double [::1] C_corr = C_corr_np
 
@@ -53,7 +68,7 @@ def vector_correlation(double [::1] Sx,
             U = sqrt(Sx[i]*Sx[i]+Sy[i]*Sy[i]+Sz[i]*Sz[i])
             V = sqrt(Sx[j]*Sx[j]+Sy[j]*Sy[j]+Sz[j]*Sz[j])
 
-            if not (iszero(U) or iszero(V)):
+            if isfinite(U) and isfinite(V) and not (iszero(U) or iszero(V)):
                 C_corr[r] += (Sx[i]*Sx[j]+Sy[i]*Sy[j]+Sz[i]*Sz[j])/U/V
             else:
                 count -= 1
@@ -61,7 +76,7 @@ def vector_correlation(double [::1] Sx,
         if (count > 0):
             C_corr[r] /= count
         else:
-            C_corr[r] = 0
+            C_corr[r] = NAN
 
     return C_corr_np
 
@@ -75,7 +90,7 @@ def vector_average(double [::1] Sx,
     cdef Py_ssize_t N = counts.shape[0]
 
     C_corr_np = np.zeros(N+1)
-    C_corr_np[N] = 1
+    C_corr_np[N] = vector_self_correlation(Sx, Sy, Sz)
 
     cdef double [::1] C_corr = C_corr_np
 
@@ -102,7 +117,7 @@ def vector_average(double [::1] Sx,
             U = sqrt(Sx[i]*Sx[i]+Sy[i]*Sy[i]+Sz[i]*Sz[i])
             V = sqrt(Sx[j]*Sx[j]+Sy[j]*Sy[j]+Sz[j]*Sz[j])
 
-            if not (iszero(U) or iszero(V)):
+            if isfinite(U) and isfinite(V) and not (iszero(U) or iszero(V)):
                 Sx_i += Sx[i]/U
                 Sy_i += Sy[i]/U
                 Sz_i += Sz[i]/U
@@ -116,7 +131,7 @@ def vector_average(double [::1] Sx,
         if (count > 0):
             C_corr[r] = (Sx_i*Sx_j+Sy_i*Sy_j+Sz_i*Sz_j)/count**2
         else:
-            C_corr[r] = 0
+            C_corr[r] = NAN
 
     return C_corr_np
 
@@ -130,7 +145,7 @@ def vector_collinearity(double [::1] Sx,
     cdef Py_ssize_t N = counts.shape[0]
 
     C_coll_np = np.zeros(N+1)
-    C_coll_np[N] = 1
+    C_coll_np[N] = vector_self_correlation(Sx, Sy, Sz)
 
     cdef double [::1] C_coll = C_coll_np
 
@@ -148,18 +163,18 @@ def vector_collinearity(double [::1] Sx,
 
             i, j = coordinate[s,0], coordinate[s,1]
 
-            U = Sx[i]*Sx[i]+Sy[i]*Sy[i]+Sz[i]*Sz[i]
-            V = Sx[j]*Sx[j]+Sy[j]*Sy[j]+Sz[j]*Sz[j]
+            U = sqrt(Sx[i]*Sx[i]+Sy[i]*Sy[i]+Sz[i]*Sz[i])
+            V = sqrt(Sx[j]*Sx[j]+Sy[j]*Sy[j]+Sz[j]*Sz[j])
 
-            if not (iszero(U) or iszero(V)):
-                C_coll[r] += (Sx[i]*Sx[j]+Sy[i]*Sy[j]+Sz[i]*Sz[j])**2/U/V
+            if isfinite(U) and isfinite(V) and not (iszero(U) or iszero(V)):
+                C_coll[r] += ((Sx[i]*Sx[j]+Sy[i]*Sy[j]+Sz[i]*Sz[j])/U/V)**2
             else:
                 count -= 1
 
         if (count > 0):
             C_coll[r] /= count
         else:
-            C_coll[r] = 0
+            C_coll[r] = NAN
 
     return C_coll_np
 
@@ -405,19 +420,15 @@ def pairs1d(rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
 
     du, dv, dw = crystal.transform(dx, dy, dz, np.linalg.inv(A))
 
-    du[du < -mu] += nu
-    dv[dv < -mv] += nv
-    dw[dw < -mw] += nw
-
-    du[du > mu] -= nu
-    dv[dv > mv] -= nv
-    dw[dw > mw] -= nw
+    du = _wrap_separation(du, nu)
+    dv = _wrap_separation(dv, nv)
+    dw = _wrap_separation(dw, nw)
 
     dx, dy, dz = crystal.transform(du, dv, dw, A)
 
     d = np.sqrt(dx**2+dy**2+dz**2)
 
-    mask = d <= d.max()*fract
+    mask = d <= d.max(initial=0.0)*fract
 
     dx = dx[mask]
     dy = dy[mask]
@@ -559,19 +570,15 @@ def pairs3d(rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
 
     du, dv, dw = crystal.transform(dx, dy, dz, np.linalg.inv(A))
 
-    du[du < -mu] += nu
-    dv[dv < -mv] += nv
-    dw[dw < -mw] += nw
-
-    du[du > mu] -= nu
-    dv[dv > mv] -= nv
-    dw[dw > mw] -= nw
+    du = _wrap_separation(du, nu)
+    dv = _wrap_separation(dv, nv)
+    dw = _wrap_separation(dw, nw)
 
     dx, dy, dz = crystal.transform(du, dv, dw, A)
 
     d = np.sqrt(dx**2+dy**2+dz**2)
 
-    mask = d <= d.max()*fract
+    mask = d <= d.max(initial=0.0)*fract
 
     dx = dx[mask]
     dy = dy[mask]
@@ -593,11 +600,18 @@ def pairs3d(rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
     metric = np.vstack((np.round(np.round(d.T/tol,1)).astype(int), \
                         ion_labels)).T
 
+    # The pair observable is unchanged on exchanging its two endpoints.
+    # Bin both directions together before the public 3D outputs mirror them.
+    x, y, z = metric[:, :3].T
+    reverse = (x < 0) | ((x == 0) & ((y < 0) | ((y == 0) & (z < 0))))
+    metric[reverse, :3] *= -1
+    d[reverse] *= -1
+    coordinate[reverse] = coordinate[reverse, ::-1]
+
     sort = np.lexsort(np.fliplr(metric).T)
 
     d = d[sort]
-    coordinate[:,0] = i[sort]
-    coordinate[:,1] = j[sort]
+    coordinate = coordinate[sort]
 
     ion_ion = ion_ion[sort]
 
@@ -610,9 +624,7 @@ def pairs3d(rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
 
     search = np.append(indices,len(d))
 
-    dx = dx[sort][indices]
-    dy = dy[sort][indices]
-    dz = dz[sort][indices]
+    dx, dy, dz = d[indices].T
     pairs = ion_ion[indices]
 
     dx = np.append(dx, 0)
@@ -623,7 +635,8 @@ def pairs3d(rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
     return dx, dy, dz, pairs, counts, search, coordinate, unique.shape[0]+1
 
 @cython.binding(True)
-def vector1d(Sx, Sy, Sz, rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
+def vector1d(Sx, Sy, Sz, rx, ry, rz, ion, nu, nv, nw, A, fract=0.25,
+             tol=1e-4, average=False):
     """
     Spherically averaged vector-pair correlations.
 
@@ -643,6 +656,9 @@ def vector1d(Sx, Sy, Sz, rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
         Fraction of longest distance for radial cutoff. Default is ``0.25``.
     tol : float, optional
         Tolerance of distances for unique pairs. Default is ``1e-4``.
+    average : bool, optional
+        Give equal weight to defined pair-class correlations at each distance.
+        An empty group of defined directions returns NaN.
 
     Returns
     -------
@@ -671,10 +687,13 @@ def vector1d(Sx, Sy, Sz, rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
 
     C_coll_ = C_corr**2
 
+    if average:
+        return average1d((C_corr, C_coll, C_corr_, C_coll_), d, pairs, tol)
     return C_corr, C_coll, C_corr_, C_coll_, d, pairs
 
 @cython.binding(True)
-def vector3d(Sx, Sy, Sz, rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
+def vector3d(Sx, Sy, Sz, rx, ry, rz, ion, nu, nv, nw, A, fract=0.25,
+             tol=1e-4, average=False, laue=None):
     """
     Three-dimensional vector-pair correlations.
 
@@ -694,6 +713,11 @@ def vector3d(Sx, Sy, Sz, rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
         Fraction of longest distance for radial cutoff. Default is ``0.25``.
     tol : float, optional
         Tolerance of distances for unique pairs. Default is ``1e-4``.
+    average : bool, optional
+        Give equal weight to defined pair-class correlations at each vector.
+        An empty group of defined directions returns NaN.
+    laue : str, optional
+        Laue class used to symmetrize correlations before pair-class averaging.
 
     Returns
     -------
@@ -733,7 +757,13 @@ def vector3d(Sx, Sy, Sz, rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
     C_corr_ = np.concatenate((C_corr_,C_corr_[:N-1]))
     C_coll_ = np.concatenate((C_coll_,C_coll_[:N-1]))
 
-    return C_corr, C_coll, C_corr_, C_coll_, dx, dy, dz, pairs
+    arrays = (C_corr, C_coll, C_corr_, C_coll_)
+    if laue is not None:
+        *arrays, dx, dy, dz, pairs = symmetrize(arrays, dx, dy, dz, pairs,
+                                                A, laue, tol)
+    if average:
+        return average3d(arrays, dx, dy, dz, pairs, tol)
+    return (*arrays, dx, dy, dz, pairs)
 
 @cython.binding(True)
 def scalar1d(S, rx, ry, rz, ion, nu, nv, nw, A, fract=0.25, tol=1e-4):
@@ -930,6 +960,14 @@ def scalar_vector3d(S, Sx, Sy, Sz, rx, ry, rz,
 
     return C_corr, dx, dy, dz, pairs
 
+def _group_means(values, starts):
+    """Average defined components in each contiguous group, row by row."""
+    valid = np.isfinite(values)
+    counts = np.add.reduceat(valid, starts, axis=1)
+    sums = np.add.reduceat(np.where(valid, values, 0.0), starts, axis=1)
+    return np.divide(sums, counts, out=np.full(sums.shape, np.nan),
+                     where=counts != 0)
+
 @cython.binding(True)
 def symmetrize(arrays, dx, dy, dz, pairs, A, laue, tol=1e-4):
     """
@@ -1028,26 +1066,14 @@ def symmetrize(arrays, dx, dy, dz, pairs, A, laue, tol=1e-4):
 
     pairs = pairs[sort]
 
-    unique, indices, counts = np.unique(metric[sort],
-                                        axis=0,
-                                        return_index=True,
-                                        return_counts=True)
-
-    search = np.append(indices,len(arr))
-
-    D = unique.shape[0]
+    _, indices = np.unique(metric[sort], axis=0, return_index=True)
 
     u_symm = total[sort][indices,0]
     v_symm = total[sort][indices,1]
     w_symm = total[sort][indices,2]
     pairs_symm = pairs[indices]
 
-    arrays_ave = np.zeros((M,D))
-
-    for i in range(M):
-        for r in range(D):
-            for s in range(search[r],search[r+1]):
-                arrays_ave[i,r] += arr[s,i]/counts[r]
+    arrays_ave = _group_means(arr.T, indices)
 
     dx_symm = (A[0,0]*u_symm+A[0,1]*v_symm+A[0,2]*w_symm).astype(float)
     dy_symm = (A[1,0]*u_symm+A[1,1]*v_symm+A[1,2]*w_symm).astype(float)
@@ -1104,21 +1130,8 @@ def average1d(arrays, d, pairs, tol=1e-4):
     arrays = arrays[:,sort]
     pairs = pairs[sort]
 
-    unique, indices, counts = np.unique(metric,
-                                        axis=0,
-                                        return_index=True,
-                                        return_counts=True)
-
-    search = np.append(indices,len(d))
-
-    D = unique.shape[0]
-
-    arrays_ave = np.zeros((M,D))
-
-    for i in range(M):
-        for r in range(D):
-            for s in range(search[r],search[r+1]):
-                arrays_ave[i,r] += arrays[i][s]/counts[r]
+    _, indices = np.unique(metric, axis=0, return_index=True)
+    arrays_ave = _group_means(arrays, indices)
 
     d_ave = d[indices]
     pairs_ave = pairs[indices]
@@ -1178,21 +1191,8 @@ def average3d(arrays, dx, dy, dz, pairs, tol=1e-4):
     arrays = arrays[:,sort]
     pairs = pairs[sort]
 
-    unique, indices, counts = np.unique(metric,
-                                        axis=0,
-                                        return_index=True,
-                                        return_counts=True)
-
-    search = np.append(indices,len(d))
-
-    D = unique.shape[0]
-
-    arrays_ave = np.zeros((M,D))
-
-    for i in range(M):
-        for r in range(D):
-            for s in range(search[r],search[r+1]):
-                arrays_ave[i,r] += arrays[i][s]/counts[r]
+    _, indices = np.unique(metric, axis=0, return_index=True)
+    arrays_ave = _group_means(arrays, indices)
 
     dx_ave = dx[indices].astype(float)
     dy_ave = dy[indices].astype(float)

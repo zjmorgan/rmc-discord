@@ -12,7 +12,8 @@ cimport cython
 cimport openmp
 
 from libc.stdlib cimport rand, RAND_MAX
-from libc.math cimport M_PI, cos, sin, exp, sqrt, acos, fabs, log
+from libc.stdint cimport uint64_t
+from libc.math cimport M_PI, cos, sin, exp, sqrt, acos, fabs, log, isfinite, INFINITY
 
 from disorder.diffuse cimport filters
 
@@ -58,6 +59,22 @@ def threads():
     for i_thread in range(num_threads):
         print('id:', buf[i_thread])
 
+cdef uint64_t random_index(uint64_t size) nogil:
+    # Rejection sampling keeps every site equally likely, including on Windows
+    # where a single rand() has only 32768 possible values.
+    cdef uint64_t base = <uint64_t>RAND_MAX + 1
+    cdef uint64_t limit, draw
+    if size <= base:
+        limit = base - base % size
+        while True:
+            draw = rand()
+            if draw < limit:
+                return draw % size
+    while True:
+        draw = random_index((size + base - 1) // base) * base + rand()
+        if draw < size:
+            return draw
+
 cpdef (double, Py_ssize_t) original_scalar(double [::1] A) nogil:
 
     cdef Py_ssize_t n = A.shape[0]
@@ -70,10 +87,13 @@ cpdef (double, \
        double, \
        Py_ssize_t) original_vector(double [::1] A,
                                    double [::1] B,
-                                   double [::1] C) nogil:
+                                   double [::1] C) except * nogil:
 
     cdef Py_ssize_t n = A.shape[0]
-    cdef Py_ssize_t i = rand() % n
+    if n == 0 or B.shape[0] != n or C.shape[0] != n:
+        with gil:
+            raise ValueError("vector component arrays must have matching, nonzero lengths")
+    cdef Py_ssize_t i = random_index(n)
 
     return A[i], B[i], C[i], i
 
@@ -379,48 +399,54 @@ cpdef void unmask_intensity(double [::1] I_calc,
     for i_hkl in prange(n_hkl):
 
         I_calc[i_hkl] = I[i_unmask[i_hkl]]
-        
+
 cpdef (double, double, double) reduced_chi_square(double [::1] calc,
                                                   double [::1] expt,
-                                                  double [::1] weight) nogil:
+                                                  double [::1] weight,
+                                                  bint nonnegative_scale=False) nogil:
 
     cdef Py_ssize_t n_hkl = calc.shape[0]
+    cdef double sum_weight = 0, sum_x = 0, sum_y = 0
+    cdef double xx = 0, xy = 0, chi_sq = 0
+    cdef double x0, y0, xmean, ymean, x, y, diff, scale, level
+    cdef Py_ssize_t i
 
-    cdef double chi_sq = 0
+    if n_hkl == 0 or expt.shape[0] < n_hkl or weight.shape[0] < n_hkl:
+        return INFINITY, 0, 0
 
-    cdef double sum_calc = 0, sum_expt = 0, sum_weight = 0
-    cdef double sum_calc_calc = 0, sum_calc_expt = 0
+    # Shift before averaging so a large common intensity offset does not
+    # cancel the small differences which determine the scale.
+    x0 = calc[0]
+    y0 = expt[0]
+    for i in prange(n_hkl):
+        sum_weight += weight[i]
+        sum_x += weight[i]*(calc[i]-x0)
+        sum_y += weight[i]*(expt[i]-y0)
+    if sum_weight <= 0 or not isfinite(sum_weight):
+        return INFINITY, 0, 0
+    xmean = sum_x/sum_weight
+    ymean = sum_y/sum_weight
 
-    cdef double inter_calc, inter_expt
+    for i in prange(n_hkl):
+        x = (calc[i]-x0)-xmean
+        y = (expt[i]-y0)-ymean
+        xx += weight[i]*x*x
+        xy += weight[i]*x*y
 
-    cdef double scale, level, diff
-
-    cdef Py_ssize_t i_hkl
-
-    for i_hkl in prange(n_hkl):
-
-        inter_calc = calc[i_hkl]*weight[i_hkl]
-        inter_expt = expt[i_hkl]*weight[i_hkl]
-
-        sum_weight += weight[i_hkl]
-
-        sum_calc += inter_calc
-        sum_expt += inter_expt
-
-        sum_calc_calc += inter_calc*calc[i_hkl]
-        sum_calc_expt += inter_calc*expt[i_hkl]
-
-    scale = (sum_weight*sum_calc_expt-sum_calc*sum_expt)\
-          / (sum_weight*sum_calc_calc-sum_calc*sum_calc)
-
-    level = (sum_expt-scale*sum_calc)/sum_weight
-
-    for i_hkl in prange(n_hkl):
-
-        diff = scale*calc[i_hkl]+level-expt[i_hkl]
-
-        chi_sq += weight[i_hkl]*diff*diff
-
+    # For a constant predictor, the weighted-mean background alone gives
+    # the minimum residual. The same boundary solves a nonnegative scale fit
+    # whose unconstrained slope would be negative.
+    scale = xy/xx if xx > 0 else 0
+    if nonnegative_scale and scale < 0:
+        scale = 0
+    level = (y0-scale*x0)+(ymean-scale*xmean)
+    for i in prange(n_hkl):
+        x = (calc[i]-x0)-xmean
+        y = (expt[i]-y0)-ymean
+        diff = scale*x-y
+        chi_sq += weight[i]*diff*diff
+    if not isfinite(chi_sq) or not isfinite(scale) or not isfinite(level):
+        return INFINITY, 0, 0
     return chi_sq, scale, level
 
 cpdef void products(double [::1] V,
@@ -1553,6 +1579,27 @@ cpdef void structural_structure_factor_mol(double complex [::1] F_cand,
                               - prod_nuc_orig[i_ind+n_ind*i_nuc]\
                               + F_nuc_cand[i_nuc]
 
+cdef (double, double, double) fit_magnetic_intensity(
+        double [::1] Qx_norm, double [::1] Qy_norm, double [::1] Qz_norm,
+        double complex [::1] Fx, double complex [::1] Fy, double complex [::1] Fz,
+        double [::1] I_calc, double [::1] I_raw, double [::1] I_flat,
+        double [::1] I_ref, double [::1] I_expt, double [::1] weight,
+        long [::1] inverses, long [::1] i_mask, long [::1] i_unmask,
+        double [::1] v_inv, long [::1] boxes,
+        double [::1] a_filt, double [::1] b_filt, double [::1] c_filt,
+        double [::1] d_filt, double [::1] e_filt, double [::1] f_filt,
+        double [::1] g_filt, double [::1] h_filt, double [::1] i_filt,
+        Py_ssize_t nh, Py_ssize_t nk, Py_ssize_t nl, Py_ssize_t n) nogil:
+
+    magnetic_intensity(I_calc, Qx_norm, Qy_norm, Qz_norm, Fx, Fy, Fz, n)
+    scattering_intensity(I_raw, I_calc, inverses, i_mask)
+    filters.filtering(I_flat, I_raw, v_inv, boxes,
+                      a_filt, b_filt, c_filt, d_filt, e_filt, f_filt,
+                      g_filt, h_filt, i_filt, nh, nk, nl)
+    unmask_intensity(I_ref, I_flat, i_unmask)
+    return reduced_chi_square(I_ref, I_expt, weight, True)
+
+
 cpdef void magnetic(double [::1] Sx,
                     double [::1] Sy,
                     double [::1] Sz,
@@ -1630,7 +1677,8 @@ cpdef void magnetic(double [::1] Sx,
                     Py_ssize_t nw,
                     Py_ssize_t n_atm,
                     Py_ssize_t n,
-                    Py_ssize_t N):
+                    Py_ssize_t N,
+                    spin_axes=None):
 
     cdef double temp, inv_temp
 
@@ -1638,6 +1686,33 @@ cpdef void magnetic(double [::1] Sx,
     cdef double scale_factor, background
 
     cdef double Sx_orig, Sy_orig, Sz_orig, Sx_cand, Sy_cand, Sz_cand, mu
+    cdef double accepted_scale, accepted_background
+    cdef bint accepted = True
+
+    if (I_ref.shape[0] == 0 or I_expt.shape[0] != I_ref.shape[0] or
+        weight.shape[0] != I_ref.shape[0] or i_unmask.shape[0] != I_ref.shape[0]):
+        raise ValueError("Magnetic fit requires matching, nonempty unmasked observations and weights")
+    if (not np.isfinite(I_expt).all() or not np.isfinite(weight).all() or
+        np.any(np.asarray(weight) < 0) or not np.any(np.asarray(weight) > 0)):
+        raise ValueError("Magnetic fit requires finite observations and nonnegative weights with positive total weight")
+
+    cdef double [:,::1] axes
+    cdef Py_ssize_t axis_row, num_axes = 0
+    if not heisenberg:
+        if spin_axes is None:
+            # Existing callers express the easy axis through each initial spin.
+            directions = np.column_stack((Sx, Sy, Sz))
+            magnitudes = np.tile(np.asarray(moment), nu*nv*nw)
+        else:
+            directions = np.asarray(spin_axes, dtype=float)
+            if directions.shape != (n_atm, 3):
+                raise ValueError("spin_axes must have shape (n_atm, 3)")
+            magnitudes = np.asarray(moment)
+        lengths = np.linalg.norm(directions, axis=1)
+        if not np.all(np.isfinite(lengths)) or np.any((magnitudes != 0) & (lengths == 0)):
+            raise ValueError("each nonzero Ising moment needs a finite, nonzero easy axis")
+        axes = np.ascontiguousarray(directions / np.where(lengths == 0, 1, lengths)[:, None])
+        num_axes = axes.shape[0]
 
     acc_moves_np = np.full(N, np.nan)
     acc_temps_np = np.full(N, np.nan)
@@ -1661,7 +1736,14 @@ cpdef void magnetic(double [::1] Sx,
 
     cdef Py_ssize_t i, j, s
 
-    chi_sq_orig = chi_sq[len(chi_sq)-1]
+    chi_sq_orig, accepted_scale, accepted_background = fit_magnetic_intensity(
+        Qx_norm, Qy_norm, Qz_norm, Fx, Fy, Fz,
+        I_calc, I_raw, I_flat, I_ref, I_expt, weight, inverses, i_mask, i_unmask,
+        v_inv, boxes, a_filt, b_filt, c_filt, d_filt, e_filt, f_filt,
+        g_filt, h_filt, i_filt, nh, nk, nl, n)
+    if not isfinite(chi_sq_orig):
+        raise ValueError("Initial magnetic state has a nonfinite profiled fit")
+    chi_sq[len(chi_sq)-1] = chi_sq_orig
     temp = temperature[len(temperature)-1]
 
     with nogil:
@@ -1677,11 +1759,19 @@ cpdef void magnetic(double [::1] Sx,
             j = i % n_atm
 
             mu = moment[j]
-
-            Sx_cand, Sy_cand, Sz_cand = candidate_moment(Sx_orig,
-                                                         Sy_orig,
-                                                         Sz_orig,
-                                                         mu)
+            if not fixed:
+                # Match the uniform radius used by magnetic.spin(fixed=False).
+                mu *= random_uniform()
+            if heisenberg:
+                Sx_cand, Sy_cand, Sz_cand = candidate_moment(Sx_orig, Sy_orig,
+                                                             Sz_orig, mu)
+            else:
+                axis_row = i % num_axes
+                if random_uniform() < 0.5:
+                    mu = -mu
+                Sx_cand = mu*axes[axis_row, 0]
+                Sy_cand = mu*axes[axis_row, 1]
+                Sz_cand = mu*axes[axis_row, 2]
 
             copy_complex(Fx_orig, Fx)
             copy_complex(Fy_orig, Fy)
@@ -1748,76 +1838,50 @@ cpdef void magnetic(double [::1] Sx,
             copy_complex(Fy, Fy_cand)
             copy_complex(Fz, Fz_cand)
 
-            magnetic_intensity(I_calc,
-                               Qx_norm,
-                               Qy_norm,
-                               Qz_norm,
-                               Fx_cand,
-                               Fy_cand,
-                               Fz_cand,
-                               n)
-
-            scattering_intensity(I_raw, I_calc, inverses, i_mask)
-
-            filters.filtering(I_flat,
-                              I_raw,
-                              v_inv,
-                              boxes,
-                              a_filt,
-                              b_filt,
-                              c_filt,
-                              d_filt,
-                              e_filt,
-                              f_filt,
-                              g_filt,
-                              h_filt,
-                              i_filt,
-                              nh,
-                              nk,
-                              nl)
-
-            unmask_intensity(I_ref, I_flat, i_unmask)
-
-            chi_sq_cand, scale_factor, background = reduced_chi_square(I_ref, 
-                                                                       I_expt, 
-                                                                       weight)
+            chi_sq_cand, scale_factor, background = fit_magnetic_intensity(
+                Qx_norm, Qy_norm, Qz_norm, Fx, Fy, Fz,
+                I_calc, I_raw, I_flat, I_ref, I_expt, weight, inverses, i_mask, i_unmask,
+                v_inv, boxes, a_filt, b_filt, c_filt, d_filt, e_filt, f_filt,
+                g_filt, h_filt, i_filt, nh, nk, nl, n)
 
             delta_chi_sq = chi_sq_cand-chi_sq_orig
 
-            if (delta_chi_sq > 0):
-                if (random_uniform() < exp(-inv_temp*delta_chi_sq)):
-                    chi_sq_orig = chi_sq_cand
-
-                    acc_moves_arr[s] = chi_sq_orig
-                    acc_temps_arr[s] = temp
-                else:
-                    Sx[i], Sy[i], Sz[i] = Sx_orig, Sy_orig, Sz_orig
-
-                    insert_complex(Sx_k, Sx_k_orig, j, n_atm)
-                    insert_complex(Sy_k, Sy_k_orig, j, n_atm)
-                    insert_complex(Sz_k, Sz_k_orig, j, n_atm)
-
-                    insert_complex(prod_x, prod_x_orig, j, n_atm)
-                    insert_complex(prod_y, prod_y_orig, j, n_atm)
-                    insert_complex(prod_z, prod_z_orig, j, n_atm)
-
-                    copy_complex(Fx, Fx_orig)
-                    copy_complex(Fy, Fy_orig)
-                    copy_complex(Fz, Fz_orig)
-
-                    rej_moves_arr[s] = chi_sq_orig
-                    rej_temps_arr[s] = temp
-            else:
+            accepted = isfinite(chi_sq_cand) and (delta_chi_sq <= 0 or
+                       random_uniform() < exp(-inv_temp*delta_chi_sq))
+            if accepted:
                 chi_sq_orig = chi_sq_cand
-
+                accepted_scale = scale_factor
+                accepted_background = background
                 acc_moves_arr[s] = chi_sq_orig
                 acc_temps_arr[s] = temp
+            else:
+                Sx[i], Sy[i], Sz[i] = Sx_orig, Sy_orig, Sz_orig
+                insert_complex(Sx_k, Sx_k_orig, j, n_atm)
+                insert_complex(Sy_k, Sy_k_orig, j, n_atm)
+                insert_complex(Sz_k, Sz_k_orig, j, n_atm)
+                insert_complex(prod_x, prod_x_orig, j, n_atm)
+                insert_complex(prod_y, prod_y_orig, j, n_atm)
+                insert_complex(prod_z, prod_z_orig, j, n_atm)
+                copy_complex(Fx, Fx_orig)
+                copy_complex(Fy, Fy_orig)
+                copy_complex(Fz, Fz_orig)
+                rej_moves_arr[s] = chi_sq_orig
+                rej_temps_arr[s] = temp
 
             chi_sq_arr[s] = chi_sq_orig
             energy_arr[s] = delta_chi_sq
             temperature_arr[s] = temp
-            scale_arr[s] = scale_factor
-            level_arr[s] = background
+            scale_arr[s] = accepted_scale
+            level_arr[s] = accepted_background
+
+        # Each trial overwrites every observable. After the last rejection,
+        # reconstruct them once from the accepted structure for display/save.
+        if not accepted:
+            fit_magnetic_intensity(
+                Qx_norm, Qy_norm, Qz_norm, Fx, Fy, Fz,
+                I_calc, I_raw, I_flat, I_ref, I_expt, weight, inverses, i_mask, i_unmask,
+                v_inv, boxes, a_filt, b_filt, c_filt, d_filt, e_filt, f_filt,
+                g_filt, h_filt, i_filt, nh, nk, nl, n)
 
     acc_moves.extend(acc_moves_arr)
     acc_temps.extend(acc_temps_arr)
@@ -1990,8 +2054,8 @@ cpdef void occupational(double [::1] A_r,
 
             unmask_intensity(I_ref, I_flat, i_unmask)
 
-            chi_sq_cand, scale_factor, background = reduced_chi_square(I_ref, 
-                                                                       I_expt, 
+            chi_sq_cand, scale_factor, background = reduced_chi_square(I_ref,
+                                                                       I_expt,
                                                                        weight)
 
             delta_chi_sq = chi_sq_cand-chi_sq_orig
@@ -2264,8 +2328,8 @@ cpdef void displacive(double [::1] Ux,
 
             unmask_intensity(I_ref, I_flat, i_unmask)
 
-            chi_sq_cand, scale_factor, background = reduced_chi_square(I_ref, 
-                                                                       I_expt, 
+            chi_sq_cand, scale_factor, background = reduced_chi_square(I_ref,
+                                                                       I_expt,
                                                                        weight)
 
             delta_chi_sq = chi_sq_cand-chi_sq_orig

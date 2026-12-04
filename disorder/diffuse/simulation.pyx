@@ -270,7 +270,8 @@ cdef void replica_exchange(double [::1] H,
     if (i != j):
         if (random_uniform() < alpha(H[j]-H[i], beta[i]-beta[j])):
             beta[i], beta[j] = beta[j], beta[i]
-            sigma[i], sigma[j] = sigma[j], sigma[i]
+            if sigma is not None:
+                sigma[i], sigma[j] = sigma[j], sigma[i]
 
 cdef double energy_moment(double [:,:,:,::1] p,
                           double [:,::1] Q,
@@ -1410,57 +1411,38 @@ def size_effect(double [:,:,:,:,::1] S,
 
 # ---
 
-cdef (double, bint) annealing_cluster(double [:,:,:,:,::1] Sx,
-                                      double [:,:,:,:,::1] Sy,
-                                      double [:,:,:,:,::1] Sz,
-                                      double [::1] clust_sx,
-                                      double [::1] clust_sy,
-                                      double [::1] clust_sz,
-                                      double [:,:,::1] J,
-                                      double [:,::,::1] A,
-                                      double [:,::,::1] g,
-                                      double [::1] B,
-                                      Py_ssize_t [::1] clust_i,
-                                      Py_ssize_t [::1] clust_j,
-                                      Py_ssize_t [::1] clust_k,
-                                      Py_ssize_t [::1] clust_a,
-                                      double [:,:,:,::1] h_eff,
-                                      bint [:,:,:,::1] b,
-                                      bint [:,:,:,::1] c,
-                                      Py_ssize_t n_c,
-                                      long [:,::1] atm_ind,
-                                      long [:,::1] img_i,
-                                      long [:,::1] img_j,
-                                      long [:,::1] img_k,
-                                      long [:,::1] pair_ind,
-                                      bint [:,::1] pair_trans,
-                                      double [::1] H,
-                                      double Eij,
-                                      double [::1] beta,
-                                      double [::1] count,
-                                      double [::1] total,
-                                      Py_ssize_t t):
+cdef bint annealing_cluster(double [:,:,:,:,::1] Sx,
+                            double [:,:,:,:,::1] Sy,
+                            double [:,:,:,:,::1] Sz,
+                            double [::1] clust_sx,
+                            double [::1] clust_sy,
+                            double [::1] clust_sz,
+                            double [:,::,::1] A,
+                            double [:,::,::1] g,
+                            double [::1] B,
+                            Py_ssize_t [::1] clust_i,
+                            Py_ssize_t [::1] clust_j,
+                            Py_ssize_t [::1] clust_k,
+                            Py_ssize_t [::1] clust_a,
+                            Py_ssize_t [::1] clust_ind,
+                            double [:,:,:,::1] h_eff,
+                            bint [:,:,:,::1] b,
+                            bint [:,:,:,::1] c,
+                            Py_ssize_t n_c,
+                            double [::1] H,
+                            double boundary_delta,
+                            double dipole_delta,
+                            double [::1] beta,
+                            Py_ssize_t t):
 
     cdef bint flip = False
 
-    cdef Py_ssize_t n_temp = H.shape[0]
-
-    cdef Py_ssize_t nu = Sx.shape[0]
-    cdef Py_ssize_t nv = Sx.shape[1]
-    cdef Py_ssize_t nw = Sx.shape[2]
-    cdef Py_ssize_t n_atm = Sx.shape[3]
-
-    cdef Py_ssize_t n_pairs = atm_ind.shape[1]
-
-    cdef double Ec = 0
+    cdef double Ec = dipole_delta
     cdef double Ek, Eb
 
-    cdef Py_ssize_t p, i_c, i_ind
-
-    cdef bint f
+    cdef Py_ssize_t i_c, i_ind
 
     cdef Py_ssize_t i, j, k, a
-    cdef Py_ssize_t i_, j_, k_, a_
 
     cdef double ux, uy, uz
     cdef double vx, vy, vz
@@ -1480,9 +1462,10 @@ cdef (double, bint) annealing_cluster(double [:,:,:,:,::1] Sx,
 
         ux, uy, uz = Sx[i,j,k,a,t], Sy[i,j,k,a,t], Sz[i,j,k,a,t]
 
-        vx = clust_sx[i_c]
-        vy = clust_sy[i_c]
-        vz = clust_sz[i_c]
+        i_ind = clust_ind[i_c]
+        vx = clust_sx[i_ind]
+        vy = clust_sy[i_ind]
+        vz = clust_sz[i_ind]
 
         dx = vx-ux
         dy = vy-uy
@@ -1515,22 +1498,22 @@ cdef (double, bint) annealing_cluster(double [:,:,:,:,::1] Sx,
             k = clust_k[i_c]
             a = clust_a[i_c]
 
-            vx = clust_sx[i_c]
-            vy = clust_sy[i_c]
-            vz = clust_sz[i_c]
+            i_ind = clust_ind[i_c]
+            vx = clust_sx[i_ind]
+            vy = clust_sy[i_ind]
+            vz = clust_sz[i_ind]
 
             Sx[i,j,k,a,t] = vx
             Sy[i,j,k,a,t] = vy
             Sz[i,j,k,a,t] = vz
 
-        H[t] += Ec+Eij
-        count[t] += 1
+        # The bond activation probabilities already account for this
+        # exchange boundary term in the forward/reverse proposal ratio.
+        H[t] += Ec+boundary_delta
 
         flip = True
 
-    total[t] += 1
-
-    return count[t]/total[t], flip
+    return flip
 
 cdef Py_ssize_t magnetic_cluster(double [:,:,:,:,::1] Sx,
                                  double [:,:,:,:,::1] Sy,
@@ -1596,7 +1579,9 @@ cdef Py_ssize_t magnetic_cluster(double [:,:,:,:,::1] Sx,
 
     cdef double n_dot_v
 
-    for p in prange(n_pairs, nogil=True):
+    # Different periodic bonds can lead to one site. Discover it once,
+    # keeping membership and its random-number stream consistent.
+    for p in range(n_pairs):
 
         i_ = (i+img_i[a,p]+nu)%nu
         j_ = (j+img_j[a,p]+nv)%nv
@@ -1808,7 +1793,7 @@ def heisenberg_cluster(double [:,:,:,:,::1] Sx,
 
     cdef Py_ssize_t n_pairs = atm_ind.shape[1]
 
-    cdef double E
+    cdef double boundary_delta, dipole_delta
 
     cdef double [::1] H = np.zeros(n_temp)
 
@@ -1862,11 +1847,8 @@ def heisenberg_cluster(double [:,:,:,:,::1] Sx,
     cdef Py_ssize_t [::1] pairs_k = np.zeros(n_pairs, dtype=np.intp)
     cdef Py_ssize_t [::1] pairs_a = np.zeros(n_pairs, dtype=np.intp)
 
-    cdef Py_ssize_t [::1] pairs_ind = np.zeros(n_pairs, dtype=np.intp)
-
     cdef bint [::1] activated = np.zeros(n_pairs, dtype=np.intc)
 
-    cdef double ux, uy, uz
     cdef double vx, vy, vz
 
     cdef double [::1] clust_ux = np.zeros(n)
@@ -1877,20 +1859,9 @@ def heisenberg_cluster(double [:,:,:,:,::1] Sx,
     cdef double [::1] clust_vy = np.zeros(n)
     cdef double [::1] clust_vz = np.zeros(n)
 
-    cdef double mx, my, mz
     cdef double nx, ny, nz
-
-    cdef double ux_perp, uy_perp, uz_perp
     cdef double vx_perp, vy_perp, vz_perp
-
-    cdef double u, n_dot_u, n_dot_v
-
-    cdef double [::1] sigma = np.full(n_temp, 0.)
-
-    cdef double [::1] count = np.zeros(n_temp)
-    cdef double [::1] total = np.zeros(n_temp)
-
-    cdef double rate, factor
+    cdef double n_dot_v
 
     cdef double [::1] beta = 1/(kB*np.copy(T_range))
 
@@ -1902,9 +1873,8 @@ def heisenberg_cluster(double [:,:,:,:,::1] Sx,
 
             for t in range(n_temp):
 
-                ux, uy, uz = Sx[i,j,k,a,t], Sy[i,j,k,a,t], Sz[i,j,k,a,t]
-
-                nx, ny, nz = gaussian_vector_candidate(ux, uy, uz, sigma[t])
+                # A state-independent reflection is its own reverse proposal.
+                nx, ny, nz = random_vector_candidate()
 
                 clust_i[0] = i
                 clust_j[0] = j
@@ -1936,15 +1906,16 @@ def heisenberg_cluster(double [:,:,:,:,::1] Sx,
 
                     b[i_,j_,k_,a_] = 1
 
-                    clust_ind[i_c] = a_+n_atm*(k_+nw*(j_+nv*i_))
+                    i_ind = a_+n_atm*(k_+nw*(j_+nv*i_))
+                    clust_ind[i_c] = i_ind
 
-                    clust_ux[i_c] = vx
-                    clust_uy[i_c] = vy
-                    clust_uz[i_c] = vz
+                    clust_ux[i_ind] = vx
+                    clust_uy[i_ind] = vy
+                    clust_uz[i_ind] = vz
 
-                    clust_vx[i_c] = vx_perp-nx*n_dot_v
-                    clust_vy[i_c] = vy_perp-ny*n_dot_v
-                    clust_vz[i_c] = vz_perp-nz*n_dot_v
+                    clust_vx[i_ind] = vx_perp-nx*n_dot_v
+                    clust_vy[i_ind] = vy_perp-ny*n_dot_v
+                    clust_vz[i_ind] = vz_perp-nz*n_dot_v
 
                     m_c = magnetic_cluster(Sx, Sy, Sz, nx, ny, nz,
                                            vx_perp, vy_perp, vz_perp,
@@ -1961,29 +1932,21 @@ def heisenberg_cluster(double [:,:,:,:,::1] Sx,
 
                     i_c += 1
 
-                E = boundary_energy(Sx, Sy, Sz, nx, ny, nz, J,
-                                    clust_i, clust_j, clust_k, clust_a, c, n_c,
-                                    atm_ind, img_i, img_j, img_k,
-                                    pair_ind, pair_inv, pair_trans, t)
+                boundary_delta = boundary_energy(
+                    Sx, Sy, Sz, nx, ny, nz, J, clust_i, clust_j, clust_k,
+                    clust_a, c, n_c, atm_ind, img_i, img_j, img_k,
+                    pair_ind, pair_inv, pair_trans, t)
 
+                dipole_delta = 0
                 if long_range:
+                    dipole_delta = energy_moment_cluster(
+                        U, Q, clust_vx, clust_vy, clust_vz,
+                        clust_ux, clust_uy, clust_uz, clust_ind, n_c, t)
 
-                    i_ind = a+n_atm*(k+nw*(j+nv*i))
-
-                    E += energy_moment_cluster(U, Q,
-                                               clust_vx, clust_vy, clust_vz,
-                                               clust_ux, clust_uy, clust_uz,
-                                               clust_ind, n_c, t)
-
-                rate, flip = annealing_cluster(Sx, Sy, Sz,
-                                               clust_vx, clust_vy, clust_vz,
-                                               J, A, g, B,
-                                               clust_i, clust_j, clust_k,
-                                               clust_a, h_eff,
-                                               b, c, n_c, atm_ind,
-                                               img_i, img_j, img_k,
-                                               pair_ind, pair_trans,
-                                               H, E, beta, count, total, t)
+                flip = annealing_cluster(
+                    Sx, Sy, Sz, clust_vx, clust_vy, clust_vz, A, g, B,
+                    clust_i, clust_j, clust_k, clust_a, clust_ind, h_eff,
+                    b, c, n_c, H, boundary_delta, dipole_delta, beta, t)
 
                 if long_range and flip:
 
@@ -1992,20 +1955,6 @@ def heisenberg_cluster(double [:,:,:,:,::1] Sx,
                                           clust_ux, clust_uy, clust_uz,
                                           clust_ind, n_c, t)
 
-                # if (rate > 0.0 and rate < 1.0):
-                #     factor = rate/(1.0-rate)
-                #     sigma[t] *= factor
-
-                #     if (sigma[t] < 0.1): sigma[t] = 0.1
-                #     if (sigma[t] > 10): sigma[t] = 10
-
-                for i in range(nu):
-                    for j in range(nv):
-                        for k in range(nw):
-                            for a in range(n_atm):
-                                c[i,j,k,a] = 0
-                                b[i,j,k,a] = 0
-
-            replica_exchange(H, beta, sigma)
+            replica_exchange(H, beta, None)
 
     return np.copy(H), 1/(kB*np.copy(beta))

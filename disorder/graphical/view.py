@@ -1426,6 +1426,10 @@ class View(QtWidgets.QMainWindow, Ui_MainWindow):
         self.tableWidget_exp.setRowCount(0)
         self.tableWidget_exp.setColumnCount(0)
 
+    def show_binning_error(self, message):
+        QtWidgets.QMessageBox.warning(self, 'Experiment binning',
+            message+'. Use Reset All to choose new bins from the original data.')
+
     def format_experiment_table(self):
         alignment = int(QtCore.Qt.AlignCenter | QtCore.Qt.AlignVCenter)
         stretch = QtWidgets.QHeaderView.Stretch

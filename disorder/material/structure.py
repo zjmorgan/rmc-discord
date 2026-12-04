@@ -7,7 +7,7 @@ import numpy as np
 from disorder.diffuse import scattering, space, powder, monocrystal, filters
 from disorder.diffuse import experimental
 from disorder.diffuse import displacive, magnetic, occupational
-from disorder.correlation import functions
+from disorder.correlation import functions, spin_statistics
 from disorder.material import crystal, symmetry, tables
 
 def factor(u, v, w, atms, occupancy, U11, U22, U33, U23, U13, U12,
@@ -166,125 +166,62 @@ def factor_magnetic(mu1, mu2, mu3, kvecs, u, v, w, atms, occupancy,
 
     Returns
     -------
-    h, k, l : 1d array, int
-        Miller indices.
+    h, k, l : 1d array
+        Miller indices, including fractional satellite positions.
     d : 1d array
-        d-spacing distance between planes of atoms.
+        d-spacing of each returned reflection.
     M1, M2, M3 : 1d array, complex
-        Magnetic tructure factor components.
+        Transverse magnetic structure factor components in direct Cartesian axes.
     mult : 1d array, int
         Multiplicity.
 
     """
 
-    p = 0.2695*10
+    lattice = (a, b, c, alpha, beta, gamma)
+    B = crystal.cartesian(*crystal.reciprocal(*lattice))
+    bounds = np.array([a, b, c]) / dmin
+    if len(kvecs):
+        offsets = np.asarray(kvecs, dtype=float).reshape(-1, 3)
+        offsets = np.unique(np.vstack((offsets, -offsets)), axis=0)
+        bounds += np.max(np.abs(offsets), axis=0)
 
-    n_atm = atms.shape[0]
+    # A parent outside the resolution sphere may have a satellite inside it.
+    axes = [np.arange(-limit, limit+1) for limit in np.floor(bounds).astype(int)]
+    parents = np.array(np.meshgrid(*axes, indexing='ij')).reshape(3, -1).T
+    allowed = ~np.atleast_1d(symmetry.absence(symops, *parents.T))
+    coordinates = parents[allowed][::-1]
+    if len(kvecs):
+        shifted = (coordinates[None, :, :] + offsets[:, None, :]).reshape(-1, 3)
+        # Multiple propagation vectors can name the same reciprocal point.
+        _, first = np.unique(shifted.round(12), axis=0, return_index=True)
+        coordinates = shifted[np.sort(first)]
 
-    inv_constants = crystal.reciprocal(a, b, c, alpha, beta, gamma)
+    q = np.linalg.norm(crystal.vector(*coordinates.T, B), axis=0)
+    keep = (q > 0) & (q <= 2*np.pi/dmin)
+    coordinates, q = coordinates[keep], q[keep]
+    # Reduce the shifted reflections themselves: only satellites that actually
+    # belong to the same reciprocal orbit contribute to its multiplicity.
+    if q.size:
+        reciprocal_ops = np.unique(symmetry.inverse(symops))
+        equivalents = np.array([symmetry.evaluate([op], coordinates.T,
+                                                  translate=False)[0].T
+                                for op in reciprocal_ops])
+        equivalents = equivalents.round(12)
+        order = np.lexsort(equivalents.transpose(2, 0, 1), axis=0)
+        orbits = np.take_along_axis(equivalents, order[:, :, None], axis=0)
+        _, first, mult = np.unique(orbits, axis=1, return_index=True,
+                                   return_counts=True)
+        coordinates = coordinates[first]
+        d = 2*np.pi/q[first]
+    else:
+        d, mult = np.empty(0), np.empty(0, dtype=int)
 
-    a_, b_, c_, alpha_, beta_, gamma_ = inv_constants
-
-    B = crystal.cartesian(a_, b_, c_, alpha_, beta_, gamma_)
-
-    hmax, kmax, lmax = np.floor(np.array([a,b,c])/dmin).astype(int)
-
-    h, k, l = np.meshgrid(np.arange(-hmax, hmax+1),
-                          np.arange(-kmax, kmax+1),
-                          np.arange(-lmax, lmax+1), indexing='ij')
-
-    h = np.delete(h, lmax+(2*lmax+1)*(kmax+(2*kmax+1)*hmax))
-    k = np.delete(k, lmax+(2*lmax+1)*(kmax+(2*kmax+1)*hmax))
-    l = np.delete(l, lmax+(2*lmax+1)*(kmax+(2*kmax+1)*hmax))
-
-    h, k, l = h[::-1], k[::-1], l[::-1]
-
-    Qh, Qk, Ql = crystal.vector(h, k, l, B)
-
-    Q = np.sqrt(Qh**2+Qk**2+Ql**2)
-
-    d = 2*np.pi/Q
-
-    ind = d >= dmin
-
-    h, k, l, d, Q = h[ind], k[ind], l[ind], d[ind], Q[ind]
-
-    ind = ~symmetry.absence(symops, h, k, l)
-
-    h, k, l, d, Q = h[ind], k[ind], l[ind], d[ind], Q[ind]
-
-    Qh, Qk, Ql = crystal.vector(h, k, l, B)
-
-    n_hkl = Q.size
-
-    coordinate = [h,k,l]
-
-    symops = np.unique(symmetry.inverse(symops))
-
-    total = []
-    for symop in symops:
-
-        transformed = symmetry.evaluate([symop], coordinate, translate=False)
-        total.append(transformed)
-
-    total = np.vstack(total)
-
-    for i in range(n_hkl):
-
-        total[:,:,i] = total[np.lexsort(total[:,:,i].T),:,i]
-
-    total = np.vstack(total)
-
-    total, ind, mult = np.unique(total, axis=1,
-                                 return_index=True,
-                                 return_counts=True)
-
-    h, k, l, d, Q = h[ind], k[ind], l[ind], d[ind], Q[ind]
-
-    ind = np.lexsort((h,k,l,d),axis=0)[::-1]
-
-    h, k, l, d, Q, mult = h[ind], k[ind], l[ind], d[ind], Q[ind], mult[ind]
-
-    if len(kvecs) > 0:
-
-        kvecs = np.array(kvecs)
-        kvecs = np.vstack([kvecs,-kvecs])
-
-        h, k, l = np.rollaxis(np.stack([h,k,l])+kvecs[...,np.newaxis], axis=1)
-
-        h, k, l = h.flatten(), k.flatten(), l.flatten()
-
-    Qh, Qk, Ql = crystal.vector(h, k, l, B)
-
-    eh, ek, el, Q = space.unit(Qh, Qk, Ql)
-
-    n_hkl = Q.size
-
-    phase_factor = np.exp(2j*np.pi*(h[:,np.newaxis]*u+
-                                    k[:,np.newaxis]*v+
-                                    l[:,np.newaxis]*w))
-
-    magnetic_form = magnetic.form(Q, atms).reshape(n_hkl,n_atm)
-
-    e_dot_mu = eh[:,np.newaxis]*mu1+ek[:,np.newaxis]*mu2+el[:,np.newaxis]*mu3
-
-    mu1_perp = mu1-e_dot_mu*eh[:,np.newaxis]
-    mu2_perp = mu2-e_dot_mu*ek[:,np.newaxis]
-    mu3_perp = mu3-e_dot_mu*el[:,np.newaxis]
-
-    dw_factors = np.exp(-2*np.pi**2*(U11*(h*a_)[:,np.newaxis]**2+
-                                     U22*(k*b_)[:,np.newaxis]**2+
-                                     U33*(l*c_)[:,np.newaxis]**2+
-                                     U23*(k*l*b_*c_*2)[:,np.newaxis]+
-                                     U13*(h*l*a_*c_*2)[:,np.newaxis]+
-                                     U12*(h*k*a_*b_*2)[:,np.newaxis]))
-
-    factors = magnetic_form*occupancy*dw_factors*phase_factor
-
-    M1 = p*(mu1_perp*factors).sum(axis=1)
-    M2 = p*(mu2_perp*factors).sum(axis=1)
-    M3 = p*(mu3_perp*factors).sum(axis=1)
-
+    h, k, l = coordinates.T
+    order = np.lexsort((h, k, l, d))[::-1]
+    h, k, l, d, mult = h[order], k[order], l[order], d[order], mult[order]
+    M1, M2, M3 = factor_magnetic_hkl(h, k, l, mu1, mu2, mu3, u, v, w,
+                                     atms, occupancy, U11, U22, U33,
+                                     U23, U13, U12, *lattice)
     return h, k, l, d, M1, M2, M3, mult
 
 def factors_hkl(h, k, l, u, v, w, atms, occupancy,
@@ -334,6 +271,7 @@ def factors_hkl(h, k, l, u, v, w, atms, occupancy,
 def factor_magnetic_hkl(h, k, l, mu1, mu2, mu3, u, v, w, atms, occupancy,
                         U11, U22, U33, U23, U13, U12,
                         a, b, c, alpha, beta, gamma):
+    """Return transverse magnetic structure factors in direct Cartesian axes."""
 
     h = np.array(h)
     k = np.array(k)
@@ -347,19 +285,13 @@ def factor_magnetic_hkl(h, k, l, mu1, mu2, mu3, u, v, w, atms, occupancy,
 
     a_, b_, c_, alpha_, beta_, gamma_ = inv_constants
 
-    B = crystal.cartesian(a_, b_, c_, alpha_, beta_, gamma_)
-
-    Qh, Qk, Ql = crystal.vector(h, k, l, B)
-
-    Q = np.sqrt(Qh**2+Qk**2+Ql**2)
-
-    Qh, Qk, Ql = crystal.vector(h, k, l, B)
-
-    n_hkl = Q.size
-
+    A = crystal.cartesian(a, b, c, alpha, beta, gamma)
+    dual = np.linalg.inv(A).T
+    Qh, Qk, Ql = crystal.vector(h, k, l, dual)
     eh, ek, el, Q = space.unit(Qh, Qk, Ql)
-
     n_hkl = Q.size
+    moment_basis = A / [a, b, c]
+    mu1, mu2, mu3 = crystal.transform(mu1, mu2, mu3, moment_basis)
 
     phase_factor = np.exp(2j*np.pi*(h[:,np.newaxis]*u+
                                     k[:,np.newaxis]*v+
@@ -750,7 +682,8 @@ class UnitCell:
 
             uc.attrs['hermann_mauguin'] = self.__hm
             uc.attrs['space_group'] = self.__sg
-            uc.attrs['laue'] = self.__laue
+            if self.__laue is not None:
+                uc.attrs['laue'] = self.__laue
 
             uc.attrs['lattice'] = self.__lat
 
@@ -814,7 +747,7 @@ class UnitCell:
 
             self.__hm = uc.attrs['hermann_mauguin']
             self.__sg = uc.attrs['space_group']
-            self.__laue = uc.attrs['laue']
+            self.__laue = uc.attrs.get('laue')
 
             self.__lat = uc.attrs['lattice']
 
@@ -1961,7 +1894,7 @@ class UnitCell:
             Colors of atoms in RGB.
 
         """
-        
+
         ind = self.__index
 
         return np.array([tables.rgb.get(atm) for atm in self.__atm[ind]])
@@ -2349,10 +2282,13 @@ class SuperCell(UnitCell):
 
         Returns
         -------
-        corr : 1d array
-            Correlation.
-        coll : 1d array
-            Collinearity.
+        corr, corr_var : 1d arrays
+            Mean cosine of the spin directions and its population variance
+            across configurations with a defined result in the bin. Sites
+            with zero physical moment do not contribute a spin direction.
+        coll, coll_var : 1d arrays
+            Mean squared cosine and its population variance. Empty bins are NaN.
+            Spatial grouping is performed separately within each configuration.
         d : 1d array
             Separation distance magnitude.
         pairs : 1d array, str
@@ -2368,22 +2304,17 @@ class SuperCell(UnitCell):
 
         _corr, _coll = [], []
 
-        for Sx, Sy, Sz in zip(self._Sx, self._Sy, self._Sz):
+        for Sx, Sy, Sz in zip(*self.get_super_cell_cartesian_magnetic_moments()):
 
             args = Sx, Sy, Sz, *coords, atms, *dims, A, fract, tol
 
-            corr, coll, _, _, d, pairs = functions.vector1d(*args)
+            corr, coll, _, _, d, pairs = functions.vector1d(*args, average=average)
 
             _corr.append(corr)
             _coll.append(coll)
 
-        data = *self.__statistics(_corr), *self.__statistics(_coll)
-
-        if average:
-
-            *data, d, pairs = functions.average1d(data, d, pairs, tol)
-
-        return (*data, d, pairs)
+        return (*spin_statistics(_corr), *spin_statistics(_coll),
+                d, pairs)
 
     def spin_correlations_3d(self, fract, tol, average=False, laue=None):
         """
@@ -2398,10 +2329,13 @@ class SuperCell(UnitCell):
 
         Returns
         -------
-        corr : 1d array
-            Correlation.
-        coll : 1d array
-            Collinearity.
+        corr, corr_var : 1d arrays
+            Mean cosine of the spin directions and its population variance
+            across configurations with a defined result in the bin. Sites
+            with zero physical moment do not contribute a spin direction.
+        coll, coll_var : 1d arrays
+            Mean squared cosine and its population variance. Empty bins are NaN.
+            Spatial grouping is performed separately within each configuration.
         dx, dy, dz : 1d array
             Separation distance vector.
         pairs : 1d array, str
@@ -2417,30 +2351,18 @@ class SuperCell(UnitCell):
 
         _corr, _coll = [], []
 
-        for Sx, Sy, Sz in zip(self._Sx, self._Sy, self._Sz):
+        for Sx, Sy, Sz in zip(*self.get_super_cell_cartesian_magnetic_moments()):
 
             args = Sx, Sy, Sz, *coords, atms, *dims, A, fract, tol
 
-            corr, coll, _, _, dx, dy, dz, pairs = functions.vector3d(*args)
+            corr, coll, _, _, dx, dy, dz, pairs = functions.vector3d(
+                *args, average=average, laue=laue)
 
             _corr.append(corr)
             _coll.append(coll)
 
-        data = *self.__statistics(_corr), *self.__statistics(_coll)
-
-        if laue is not None:
-
-            args = data, dx, dy, dz, pairs, A, laue, tol
-
-            *data, dx, dy, dz, pairs = functions.symmetrize(*args)
-
-        if average:
-
-            args = data, dx, dy, dz, pairs, tol
-
-            *data, dx, dy, dz, pairs = functions.average3d(*args)
-
-        return (*data, dx, dy, dz, pairs)
+        return (*spin_statistics(_corr), *spin_statistics(_coll),
+                dx, dy, dz, pairs)
 
     def occupancy_correlations_1d(self, fract, tol, average=False):
         """
@@ -2679,13 +2601,13 @@ class SuperCell(UnitCell):
         ions = self.get_unit_cell_ions()
 
         occ = self.get_occupancies()
-        U = self.get_cartesian_anisotropic_displacement_parameters()
+        U = self.get_anisotropic_displacement_parameters()
 
         g = self.get_g_factors()
 
         intensity = []
 
-        for Sx, Sy, Sz in zip(self._Sx, self._Sy, self._Sz):
+        for Sx, Sy, Sz in zip(*self.get_super_cell_cartesian_magnetic_moments()):
 
             args = Sx, Sy, Sz, occ, *U, *coords, ions, Q, A, D, *dims, g
 
@@ -2727,7 +2649,7 @@ class SuperCell(UnitCell):
         ions = self.get_unit_cell_ions()
 
         occ = self.get_occupancies()
-        U = self.get_cartesian_anisotropic_displacement_parameters()
+        U = self.get_anisotropic_displacement_parameters()
 
         g = self.get_g_factors()
 
@@ -2743,13 +2665,11 @@ class SuperCell(UnitCell):
 
         intensity = []
 
-        for Sx, Sy, Sz in zip(self._Sx, self._Sy, self._Sz):
-
-            spins = Sx, Sy, Sz
+        for spins in zip(*self.get_super_cell_cartesian_magnetic_moments()):
 
             args = *spins, occ, *U, *coords, ions, *trans, *dims, *points, g
 
-            intensity.append(monocrystal.magnetic(*args))
+            intensity.append(monocrystal.magnetic(*args) / len(ops))
 
         I, sigma_sq = self.__statistics(intensity)
 

@@ -385,7 +385,7 @@ class test_refinement(unittest.TestCase):
         e = np.sqrt(y_obs)
         weight = 1/e**2
 
-        chi_sq, scale, level = refinement.reduced_chi_square(y_fit, 
+        chi_sq, scale, level = refinement.reduced_chi_square(y_fit,
                                                              y_obs,
                                                              weight)
 
@@ -1687,8 +1687,8 @@ class test_refinement(unittest.TestCase):
 
         i_mask, i_unmask = space.indices(mask)
 
-        I_expt = I[mask]
-        inv_sigma_sq = 1/np.sqrt(I[mask])
+        I_expt = I[~mask]
+        inv_sigma_sq = 1/np.sqrt(I[~mask])
 
         n_uvw = nu*nv*nw
 

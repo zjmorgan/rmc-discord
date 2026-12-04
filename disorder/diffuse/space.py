@@ -483,7 +483,7 @@ def condition(H, K, L, nu=1, nv=1, nw=1, centering=None):
     return H[cond], K[cond], L[cond], cond
 
 def mapping(h_range, k_range, l_range, nh, nk, nl,
-            nu, nv, nw, W=np.eye(3), laue=None):
+            nu, nv, nw, W=np.eye(3), laue=None, magnetic=False):
     """
     Reciprocal space mapping.
 
@@ -501,6 +501,9 @@ def mapping(h_range, k_range, l_range, nh, nk, nl,
         Default is the identity matrix.
     laue : str
         Laue class to use for symmetrization. Default is ``None``.
+    magnetic : bool, optional
+        Use the nearest Fourier mode, including the zone-center mode, for
+        magnetic scattering. Opposite wavevectors then use conjugate modes.
 
     Returns
     -------
@@ -528,22 +531,22 @@ def mapping(h_range, k_range, l_range, nh, nk, nl,
 
     h, k, l = crystal.transform(h_, k_, l_, W)
 
-    H = np.round(h*nu).astype(int)
-    K = np.round(k*nv).astype(int)
-    L = np.round(l*nw).astype(int)
+    if magnetic:
+        def nearest_mode(coordinate, size):
+            scaled = coordinate*size
+            # Treat floating-point roundoff at a half-grid boundary as a tie.
+            # Choosing away from zero on either side preserves inversion.
+            tol = 8*np.finfo(float).eps*np.max(np.abs(scaled), initial=1.)
+            return (np.sign(scaled)*np.floor(np.abs(scaled)+0.5+tol)).astype(int)
 
-    iH = np.mod(H, nu)
-    iK = np.mod(K, nv)
-    iL = np.mod(L, nw)
-
-    mask = (iH == 0) & (~np.isclose(np.mod(h*nu,nu),0))
-    H[mask] += 1
-
-    mask = (iK == 0) & (~np.isclose(np.mod(k*nv,nv),0))
-    K[mask] += 1
-
-    mask = (iL == 0) & (~np.isclose(np.mod(l*nw,nw),0))
-    L[mask] += 1
+        H, K, L = nearest_mode(h, nu), nearest_mode(k, nv), nearest_mode(l, nw)
+    else:
+        H = np.round(h*nu).astype(int)
+        K = np.round(k*nv).astype(int)
+        L = np.round(l*nw).astype(int)
+        for coordinate, index, size in ((h, H, nu), (k, K, nv), (l, L, nw)):
+            off_bragg = (index % size == 0) & ~np.isclose(coordinate*size % size, 0)
+            index[off_bragg] += 1
 
     if (laue == None or laue == 'None'):
 

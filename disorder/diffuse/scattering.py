@@ -255,7 +255,7 @@ class Simulation:
 
         else:
 
-            self.sc = sc(filename)
+            self.sc = sc(filename) if callable(sc) else sc
 
             self.load(filename)
 
@@ -1086,6 +1086,8 @@ class Refinement:
 
     def __init__(self, sc, filename):
 
+        self.statistics = []
+        self.initialize_refinement()
         name, ext = os.path.splitext(filename)
 
         if ext == '.h5':
@@ -1129,11 +1131,6 @@ class Refinement:
 
         self.sc.save(filename)
 
-        with open('tmp.npy', 'rb') as f:
-
-            signal = np.load(f)
-            sigma_sq = np.load(f)
-
         with h5py.File(filename, 'a') as f:
 
             data = f.create_group('disorder/data')
@@ -1141,8 +1138,8 @@ class Refinement:
             data.create_dataset('extents', data=self.extents)
             data.create_dataset('bins', data=self.bins)
 
-            data.create_dataset('signal', data=signal)
-            data.create_dataset('sigma_sq', data=sigma_sq)
+            data.create_dataset('signal', data=self.__original_signal)
+            data.create_dataset('sigma_sq', data=self.__original_sigma_sq)
 
             ref = f.create_group('disorder/refinement')
 
@@ -1151,6 +1148,13 @@ class Refinement:
 
             ref.create_dataset('signal', data=self.__signal)
             ref.create_dataset('sigma_sq', data=self.__sigma_sq)
+
+            if self.statistics:
+                stats = ref.create_group('statistics')
+                for index, history in enumerate(self.statistics):
+                    run = stats.create_group(str(index))
+                    for key, values in history.items():
+                        run.create_dataset(key, data=values)
 
     def load(self, filename):
         """
@@ -1172,8 +1176,9 @@ class Refinement:
             self.extents = data['extents'][...]
             self.bins = data['bins'][...]
 
-            signal = data['signal'][...]
-            sigma_sq = data['sigma_sq'][...]
+            self.__original_signal = data['signal'][...]
+            self.__original_sigma_sq = data['sigma_sq'][...]
+            self.statistics = []
 
             if 'refinement' in f['disorder'].keys():
 
@@ -1182,24 +1187,18 @@ class Refinement:
                 self.__extents = ref['extents'][...]
                 self.__bins = ref['bins'][...]
 
-                self.__signal = ref['signal'][...]
-                self.__sigma_sq = ref['sigma_sq'][...]
+                self.__signal = np.asarray(ref['signal'], dtype=float)
+                self.__sigma_sq = np.asarray(ref['sigma_sq'], dtype=float)
+                if 'statistics' in ref:
+                    stats = ref['statistics']
+                    for index in sorted(stats, key=int):
+                        run = stats[index]
+                        self.statistics.append({key: values[...].tolist()
+                                                for key, values in run.items()})
 
             else:
 
-                self.__extents = self.extents
-                self.__bins = sigma_sq
-
-                self.__signal = signal
-                self.__sigma_sq = sigma_sq
-
-        if os.path.exists('tmp.npy'):
-            os.remove('tmp.npy')
-
-        with open('tmp.npy', 'wb') as f:
-
-             np.save(f, signal)
-             np.save(f, sigma_sq)
+                self.reset_intensity()
 
     def load_intensity(self, filename):
         """
@@ -1212,20 +1211,11 @@ class Refinement:
 
         """
 
-        self.__signal, self.__sigma_sq, *binning = experimental.data(filename)
+        self.__original_signal, self.__original_sigma_sq, *binning = experimental.data(filename)
 
         self.extents, self.bins = binning[0:3], binning[3:6]
 
-        if os.path.exists('tmp.npy'):
-            os.remove('tmp.npy')
-
-        with open('tmp.npy', 'wb') as f:
-
-             np.save(f, self.__signal)
-             np.save(f, self.__sigma_sq)
-
-        self.__extents = self.extents
-        self.__bins = self.bins
+        self.reset_intensity()
 
     def reset_intensity(self):
         """
@@ -1233,10 +1223,9 @@ class Refinement:
 
         """
 
-        with open('tmp.npy', 'rb') as f:
-
-            self.__signal = np.load(f)
-            self.__sigma_sq = np.load(f)
+        self.__signal = self.__original_signal.astype(float, copy=True)
+        self.__sigma_sq = self.__original_sigma_sq.astype(float, copy=True)
+        self.statistics = []
 
         self.__extents = self.extents
         self.__bins = self.bins
@@ -1267,6 +1256,7 @@ class Refinement:
 
         self.__extents = values
         self.__bins = self.__signal.shape
+        self.statistics = []
 
     def rebin(self, sizes):
         """
@@ -1282,10 +1272,11 @@ class Refinement:
         bins = [size if (0 < size < bins) else bins \
                 for size, bins in zip(sizes, self.__bins)]
 
-        self.__signal = experimental.rebin(self.__signal, bins)
-        self.__sigma_sq = experimental.rebin(self.__sigma_sq, bins)
+        self.__signal, self.__sigma_sq, self.__extents = experimental.rebin_measurements(
+            self.__signal, self.__sigma_sq, bins, self.__extents)
 
         self.__bins = self.__signal.shape
+        self.statistics = []
 
     def punch(self, radii, centering='P', outlier=1.5, ptype='cuboid'):
         """
@@ -1323,7 +1314,8 @@ class Refinement:
         params = *radii, *self.__extents, centering, outlier, ptype
 
         self.__signal = experimental.punch(self.__signal, *params)
-        self.__sigma_sq = experimental.punch(self.__sigma_sq, *params)
+        self.__sigma_sq[~np.isfinite(self.__signal)] = np.nan
+        self.statistics = []
 
     def __step(self, vmin, vmax, size):
 
@@ -1363,7 +1355,7 @@ class Refinement:
 
     def __mask(self):
 
-        return experimental.mask(self.__signal, self.__sigma_sq)
+        return experimental.measurement_mask(self.__signal, self.__sigma_sq)
 
     def __mask_indices(self):
 
@@ -1382,22 +1374,17 @@ class Refinement:
 
         """
 
-        self.__acc_moves, self.__acc_temps = [], []
-        self.__rej_moves, self.__rej_temps = [], []
-
-        self.__energy, self.__scale = [], []
-
-        self.__chi_sq, self.__temperature =  [np.inf], [temp]
+        self.__initial_temp = temp
         self.__constant = const
 
-        dims = self.sc.get_super_cell_extents()
+    def __prepare_magnetic(self):
 
-        rx, ry, rz, _ = self.sc.get_super_cell_cartesian_atomic_coordinates()
+        dims = self.sc.get_super_cell_extents()
 
         extents = self.__extents
         bins = self.__bins
 
-        mapping = space.mapping(*extents, *bins, *dims)
+        mapping = space.mapping(*extents, *bins, *dims, magnetic=True)
 
         h, k, l, self.__H, self.__K, self.__L, \
         self.__indices, self.__inverses, symops = mapping
@@ -1422,25 +1409,22 @@ class Refinement:
 
         self.__space_factor = space.factor(*dims)
 
-        isotopes = self.sc.get_unit_cell_isotopes()
         ions = self.sc.get_unit_cell_ions()
 
         occ = self.sc.get_occupancies()
-        U = self.sc.get_cartesian_anisotropic_displacement_parameters()
+        U = self.sc.get_anisotropic_displacement_parameters()
 
         g = self.sc.get_g_factors()
 
         a_, b_, c_, *_ = self.sc.get_reciprocal_lattice_constants()
 
-        self.__T = space.debye_waller(*extents, *bins, *U, a_, b_, c_)
+        T = space.debye_waller(*extents, *bins, *U, a_, b_, c_)
 
         form_factor = magnetic.form(Q, ions, g)
 
-        self.__mag_factors = space.prefactors(form_factor, phase_factor, occ)
-
-        scattering_length = length(isotopes, Q.size)
-
-        self.__factors = space.prefactors(scattering_length, phase_factor, occ)
+        # SuperCell stores unit spin directions. Apply each site's moment once.
+        mu = self.sc.get_magnetic_moment_magnitude()
+        self.__mag_factors = T*space.prefactors(form_factor, phase_factor, occ*mu)
 
     def __initialize_magnetic(self):
 
@@ -1457,7 +1441,7 @@ class Refinement:
 
         dirs = self.__Qx_norm, self.__Qy_norm, self.__Qz_norm
 
-        structure = magnetic.structure(*dirs, *transform, self.__factors)
+        structure = magnetic.structure(*dirs, *transform, self.__mag_factors)
 
         self.__Sx_k, self.__Sy_k, self.__Sz_k, self.__i_dft = transform
 
@@ -1530,15 +1514,17 @@ class Refinement:
             Number of Monte Carlo cycles.
         sigma : list
             Pixel size of filter along each dimension.
+        batch : int
+            Number of independent refinements. On completion, `statistics`
+            contains one dictionary of fit histories per returned spin state.
 
         """
 
         fixed, heisenberg = True, True
 
-        mu = self.sc.get_magnetic_moment_magnitude()
-
         dims = self.sc.get_super_cell_extents()
         n_atm = self.sc.get_number_atoms_per_unit_cell()
+        unit_moments = np.ones(n_atm)
 
         n = self.sc.get_number_atoms_per_super_cell()
 
@@ -1546,15 +1532,13 @@ class Refinement:
 
         bins = self.__bins
 
-        self.sc._Sx, self.sc._Sy, self.sc._Sz = [], [], []
+        self.__prepare_magnetic()
+        batch_x, batch_y, batch_z = [], [], []
+        histories = []
 
         for b in range(batch):
 
-            self.sc.randomize_magnetic_moments()
-
-            self.__Sx = self.sc._Sx[b]
-            self.__Sy = self.sc._Sy[b]
-            self.__Sz = self.sc._Sz[b]
+            self.__Sx, self.__Sy, self.__Sz = magnetic.spin(*dims, n_atm)
 
             self.__initialize_magnetic()
 
@@ -1584,10 +1568,9 @@ class Refinement:
 
             indices = self.__i_dft, self.__inverses, *self.__mask_indices()
 
-            accepted = self.__acc_moves, self.__acc_temps
-            rejected = self.__rej_moves, self.__rej_temps
-            statistics = self.__chi_sq, self.__energy
-            optimization = self.__temperature, self.__scale, self.__constant
+            accepted, acc_temps, rejected, rej_temps = [], [], [], []
+            chi_sq, energy = [np.inf], []
+            temperature, scale, background = [self.__initial_temp], [], []
 
             factors = self.__space_factor, self.__mag_factors
 
@@ -1598,12 +1581,20 @@ class Refinement:
 
             args = *spins, *dirs, *trans, *trans_orig, *trans_cand, *struct, \
                    *struct_orig, *struct_cand, *prod, *prod_orig, *prod_cand, \
-                   *factors, mu, *intensities, *filters, *indices, \
-                   *accepted, *rejected, *statistics, *optimization, \
+                   *factors, unit_moments, *intensities, *filters, *indices, \
+                   accepted, acc_temps, rejected, rej_temps, chi_sq, energy, \
+                   temperature, scale, background, self.__constant, \
                    *opts, *bins, *dims, n_atm, n, N
 
             refinement.magnetic(*args)
 
-            self.sc._Sx[b] = self.__Sx.copy()
-            self.sc._Sy[b] = self.__Sy.copy()
-            self.sc._Sz[b] = self.__Sz.copy()
+            batch_x.append(self.__Sx)
+            batch_y.append(self.__Sy)
+            batch_z.append(self.__Sz)
+            histories.append(dict(accepted=accepted, accepted_temps=acc_temps,
+                                  rejected=rejected, rejected_temps=rej_temps,
+                                  chi_sq=chi_sq, energy=energy, temperature=temperature,
+                                  scale=scale, background=background))
+
+        self.sc._Sx, self.sc._Sy, self.sc._Sz = batch_x, batch_y, batch_z
+        self.statistics = histories

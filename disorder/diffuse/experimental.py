@@ -85,14 +85,68 @@ def mask(signal, error_sq):
 
     """
 
-    mask = np.isnan(signal)\
-         + np.isinf(signal)\
-         + np.less_equal(signal, 0, where=~np.isnan(signal))\
-         + np.isnan(error_sq)\
-         + np.isinf(error_sq)\
-         + np.less_equal(error_sq, 0, where=~np.isnan(error_sq))
+    return measurement_mask(signal, error_sq) | (np.ma.getdata(signal) <= 0)
 
-    return mask
+
+def measurement_mask(signal, error_sq):
+    """A signed background-subtracted measurement is valid with finite positive variance."""
+    variance = np.ma.getdata(error_sq)
+    return (np.ma.getmaskarray(signal) | np.ma.getmaskarray(error_sq)
+            | ~np.isfinite(np.ma.getdata(signal))
+            | ~np.isfinite(variance) | (variance <= 0))
+
+def measurement_bin_edges(old, new):
+    """Disjoint voxel groups with uniformly spaced mean source coordinates."""
+    if not isinstance(new, (int, np.integer)) or not 1 <= new <= old:
+        raise ValueError("Invalid output bin count: {} for {} inputs".format(new, old))
+    if new == 1:
+        return np.array([0, old], dtype=int)
+    # Consecutive centroid gaps are half the sum of adjacent group widths.
+    # Alternating widths are therefore necessary and sufficient for a regular grid.
+    even, odd = (new+1)//2, new//2
+    choices = []
+    for a in range(1, (old-odd)//even+1):
+        b, rem = divmod(old-even*a, odd)
+        if rem == 0:
+            choices.append((abs(a-b), a, b))
+    if not choices:
+        raise ValueError("Cannot bin {} voxels into {} disjoint groups with "
+                         "uniformly spaced centroids".format(old, new))
+    _, a, b = min(choices)
+    widths = np.empty(new, dtype=int)
+    widths[::2], widths[1::2] = a, b
+    return np.r_[0, np.cumsum(widths)]
+
+
+def rebin_measurements(signal, error_sq, binsize, ranges):
+    """Mean intensities, variances of the means and their center-coordinate ranges.
+
+    Original voxel estimates are assumed independent. Each voxel enters exactly
+    one group. An incomplete group is invalid so its reported centroid and
+    normalization continue to describe the same measurement.
+    """
+    if np.shape(signal) != np.shape(error_sq) or np.ndim(signal) != 3:
+        raise ValueError("Signal and variance must have the same 3D shape")
+    if len(binsize) != 3 or len(ranges) != 3:
+        raise ValueError("Three output sizes and coordinate ranges are required")
+    invalid = measurement_mask(signal, error_sq)
+    values = np.where(invalid, np.nan, np.ma.getdata(signal))
+    variances = np.where(invalid, np.nan, np.ma.getdata(error_sq))
+    extents = []
+    for axis, (old, new, limits) in enumerate(zip(signal.shape, binsize, ranges)):
+        edges = measurement_bin_edges(old, new)
+        coords = np.linspace(*limits, old)
+        first = (coords[0]+coords[edges[1]-1])/2
+        last = (coords[edges[-2]]+coords[-1])/2
+        extents.append([first, last])
+        if old != new:
+            shape = [1, 1, 1]
+            shape[axis] = new
+            widths = np.diff(edges).astype(float).reshape(shape)
+            values = np.add.reduceat(values, edges[:-1], axis=axis)/widths
+            variances = np.add.reduceat(variances, edges[:-1], axis=axis)/widths**2
+    return values, variances, extents
+
 
 def rebin(a, binsize):
 
@@ -195,29 +249,22 @@ def factors(n):
 def punch(data, radius_h, radius_k, radius_l, h_range, k_range, l_range,
           centering='P', outlier=1.5, ptype='cuboid'):
 
-    step_h = (h_range[1]-h_range[0])/data.shape[0]
-    step_k = (k_range[1]-k_range[0])/data.shape[1]
-    step_l = (l_range[1]-l_range[0])/data.shape[2]
-
     box = [int(round(radius_h)), int(round(radius_k)), int(round(radius_l))]
 
-    min_h, max_h = h_range
-    min_k, max_k = k_range
-    min_l, max_l = l_range
+    # The bounds describe voxel centers, including after cropping and rebinning.
+    sites = []
+    for (low, high), n in zip((h_range, k_range, l_range), data.shape):
+        coords = np.linspace(low, high, n)
+        sites.append([(v, int(np.argmin(abs(coords-v))))
+                      for v in range(int(np.ceil(low)), int(np.floor(high))+1)])
 
-    h_range = [int(round(min_h)), int(round(max_h))]
-    k_range = [int(round(min_k)), int(round(max_k))]
-    l_range = [int(round(min_l)), int(round(max_l))]
-
-    for h in range(h_range[0], h_range[1]+1):
-        for k in range(k_range[0], k_range[1]+1):
-            for l in range(l_range[0], l_range[1]+1):
+    for h, ih in sites[0]:
+        for k, ik in sites[1]:
+            for l, il in sites[2]:
 
                 if reflections(h, k, l, centering=centering):
 
-                    i_hkl = [int(np.round((h-h_range[0])/step_h,4)),\
-                             int(np.round((k-k_range[0])/step_k,4)),\
-                             int(np.round((l-l_range[0])/step_l,4))]
+                    i_hkl = [ih, ik, il]
 
                     h0, h1 = i_hkl[0]-box[0], i_hkl[0]+box[0]+1
                     k0, k1 = i_hkl[1]-box[1], i_hkl[1]+box[1]+1
@@ -231,31 +278,26 @@ def punch(data, radius_h, radius_k, radius_l, h_range, k_range, l_range,
                     if (k1 >= data.shape[1]): k1 = data.shape[1]
                     if (l1 >= data.shape[2]): l1 = data.shape[2]
 
-                    values = data[h0:h1,k0:k1,l0:l1].copy()
+                    region = data[h0:h1,k0:k1,l0:l1]
+                    values = np.ma.getdata(region)
+                    usable = ~np.ma.getmaskarray(region) & np.isfinite(values)
 
                     if ptype == 'ellipsoid':
-                        values_outside = values.copy()
                         x, y, z = np.meshgrid(np.arange(h0,h1)-i_hkl[0],
                                               np.arange(k0,k1)-i_hkl[1],
                                               np.arange(l0,l1)-i_hkl[2],
                                               indexing='ij')
-                        mask = (x/box[0])**2+(y/box[1])**2+(z/box[2])**2 > 1
-                        values[mask] = np.nan
-
-                    Q3 = np.nanpercentile(values.data,75)
-                    Q1 = np.nanpercentile(values.data,25)
+                        usable &= ((x/max(1,box[0]))**2+(y/max(1,box[1]))**2
+                                   +(z/max(1,box[2]))**2 <= 1)
+                    if not np.any(usable):
+                        continue
+                    Q1, Q3 = np.percentile(values[usable], [25, 75])
 
                     interquartile = Q3-Q1
 
-                    reject = (values >= Q3+outlier*interquartile) | \
+                    reject = (values > Q3+outlier*interquartile) | \
                              (values <  Q1-outlier*interquartile)
-
-                    values[reject] = np.nan
-
-                    if ptype == 'ellipsoid':
-                        values[mask] = values_outside[mask].copy()
-
-                    data[h0:h1,k0:k1,l0:l1] = values.copy()
+                    region[usable & reject] = np.nan
 
     return data
 
@@ -315,7 +357,7 @@ def reflections(h, k, l, centering='P'):
 
     return allow
 
-def correlations(fname, data, label):
+def correlations(fname, data, label, standard_errors=None):
 
     blocks = pv.MultiBlock()
     points = np.column_stack((data[0],data[1],data[2]))
@@ -337,15 +379,19 @@ def correlations(fname, data, label):
     form = vectors if label.startswith('vector') else scalars
     if label.endswith('pair'):
         labels = np.unique(pairs)
-        for t, array in zip(form, datasets):
+        for i, (t, array) in enumerate(zip(form, datasets)):
             for label in labels:
                 mask = pairs == label
                 blocks[t+'-'+label] = pv.PolyData(points[mask])
                 blocks[t+'-'+label].point_data[t] = array[mask]
+                if standard_errors is not None:
+                    blocks[t+'-'+label].point_data[t+'_SEM'] = standard_errors[i][mask]
     else:
-        for t, array in zip(form, datasets):
+        for i, (t, array) in enumerate(zip(form, datasets)):
             blocks[t] = pv.PolyData(points)
             blocks[t].point_data[t] = array
+            if standard_errors is not None:
+                blocks[t].point_data[t+'_SEM'] = standard_errors[i]
 
     blocks.save(fname, binary=False)
 
@@ -356,5 +402,5 @@ def intensity(fname, h, k, l, intensity, B=np.eye(3)):
 
     grid = pv.StructuredGrid(h, k, l)
     grid.point_data['intensity'] = intensity.flatten(order='F')
-    grid.transform(T)
+    grid.transform(T, inplace=True)
     grid.save(fname, binary=True)

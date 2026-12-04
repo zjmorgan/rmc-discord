@@ -21,3 +21,37 @@ which gives the likelihood of a bad move being accepted with energy change $$\De
 \\[T=T_0e^{-\lambda t}\\]
 
 where $$T_0$$ is the temperature prefactor and $$\lambda$$ is the decay constant.
+
+### Interpreting a magnetic refinement
+
+Magnetic neutron intensity depends on the component of the magnetic structure
+factor perpendicular to the measured scattering vector. A restricted set of
+scattering directions can therefore admit different spin correlations with the
+same intensities. For example, on a line parallel to the z axis the longitudinal
+spin components are invisible. Reversing every spin also preserves the
+unpolarized magnetic intensity.
+
+The magnetic fit profiles a nonnegative intensity scale and a constant
+background against the measured voxels. Multiplying every moment by the same
+factor multiplies the calculated intensity by the square of that factor. A free
+intensity scale can absorb this change exactly. Absolute moment magnitudes
+therefore require an external scale or independently supplied moments.
+
+The displayed chi-square is a sum over measured voxels. Its numerical size
+depends on the experimental variances, the mask and the number of points.
+Annealing temperature controls move acceptance during optimization.
+
+Finite negative and zero background-subtracted measurements contribute when
+their variance is positive and the voxel is unmasked. Rebinning groups input
+voxels into disjoint bins with uniformly spaced centroids. For an average of
+$$n$$ independent measurements, the variance of the bin mean is the sum of the
+input variances divided by $$n^2$$. A bin containing an invalid voxel is masked.
+Correlations already present in the original experimental data require
+additional information beyond the per-voxel variances supplied in the input.
+
+The moment correlation measures the cosine of the angle between nonzero spins.
+For independent refinements of the same data, the standard error of the mean
+correlation describes variation across those refinements. Estimating that
+variation requires at least two independent runs. An experimental confidence
+interval additionally requires a model of measurement uncertainty and evidence
+that the measured reciprocal-space coverage constrains the reported quantity.
