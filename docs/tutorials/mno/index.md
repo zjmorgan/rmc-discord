@@ -1,8 +1,8 @@
 # **MnO -- magnetic**
 
-This example is courtesy of 
+This example is courtesy of
 [Joseph A. M. Paddison, Matthias J. Gutmann, J. Ross Stewart, Matthew G. Tucker, Martin T. Dove, David A. Keen, and Andrew L. Goodwin
-Phys. Rev. B 97, 014429](https://journals.aps.org/prb/abstract/10.1103/PhysRevB.97.014429) 
+Phys. Rev. B 97, 014429](https://journals.aps.org/prb/abstract/10.1103/PhysRevB.97.014429)
 
 ### Getting started on `analysis.sns.gov`
 1. Open a terminal (Ctrl+Alt+T)
@@ -41,7 +41,7 @@ To define a supercell, it is first necessary to construct a unit cell from the a
           If available, *Magnetic parameters* allows the magnetic ion to be chosen along with the magnetic moment component along the crystal axes.
           If a valid  `.mcif` is used, the magnetic symmetry will be accounted for. The $$g$$-factor can also be specified.
      - Select *Magnetic parameters*, choose $$\mathrm{Mn2+}$$ ions and deactivate site 2 since oxygen is nonmagnetic.
-     - Create a supercell with size $$N_1=8$$, $$N_2=8$$, and $$N_3=8$$ by entering the number of cells along each crystal axes. 
+     - Create a supercell with size $$N_1=8$$, $$N_2=8$$, and $$N_3=8$$ by entering the number of cells along each crystal axes.
 3. Optionally save the CIF file of the supercell and visualize it in external program [VESTA](https://jp-minerals.org/vesta/en/)
 
 <p align="center">
@@ -63,7 +63,7 @@ Crystal tab
 Once a supercell is defined, the experimental data can be loaded and preprocessed for refinement
 
 1. Load a HDF5 (H5) with the diffuse scattering data
-  - The button is located on the upper left corner of window *Load NeXus file*. 
+  - The button is located on the upper left corner of window *Load NeXus file*.
   - Choose `MnO.h5`.
   - The loaded data are displayed as three separate reciprocal space slices: $$(0kl)$$, $$(h0l)$$, and $$(hk0)$$.
     - The table displays the binning information along each reciprocal space dimension.
@@ -100,7 +100,7 @@ Setup and run a refinement.
   - Under each corresponding tab is a set of options relevant to that disorder type.
   - Choose *Magnetic* and leave the check box marked for *Fixed moment*
 2. Set the refinement temperature prefactor and decay constant
-  - The temperature *Prefactor* is the initial temperature. 
+  - The temperature *Prefactor* is the initial temperature.
   - Start at `1e+4`.
   - The decay *Constant* is the rate at which the temperature decreases with each move as a Newtonian cooling function. - Start at `1e-3`.
 3. Choose between a single run or *Batch* job by specifying the number of runs
@@ -141,6 +141,9 @@ After completing a refinement, the pair correlations can be calculated.
     - Specifying 1e-2, for example, means that distances 0.333 and 0.334 are equivalent distances since they round to 0.33 using two decimal places.
   - The *Average* check box averages common separation vectors with different atom-pair types.
     - By unclicking *Average*, it is possible to only plot certain atom-pair types by utilizing the check boxes in the table.
+  - Magnetic correlation is the mean cosine between nonzero spin directions. Collinearity is the mean squared cosine. A bin without a defined direction has no value.
+  - For each bin, the magnetic error bar is one estimated standard error of the mean across independent refined runs with defined values. At least two such runs are needed. Symmetry and pair-type averaging are applied within each run first.
+  - Magnetic CSV exports include `corr_sem` and `coll_sem`. VTK blocks include matching `_SEM` arrays. Projects saved by older versions can display their saved means. Recalculate correlations from the saved spin configurations to obtain the new uncertainty fields.
   - The correlations may be saved as either a CSV file or VTK file which can be opened in external programs like [ParaView](https://www.paraview.org/) for visualization.
 2. Calculate the one-dimensional and three-dimensional correlations
   - In the upper right of each tab are the different correlation options: *Magnetic*, *Occupancy*, and *Displacement*

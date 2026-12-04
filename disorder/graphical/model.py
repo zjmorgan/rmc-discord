@@ -11,6 +11,7 @@ from disorder.diffuse import magnetic, occupational, displacive, refinement
 from disorder.material import crystal, symmetry, tables
 
 import disorder.correlation.functions as correlations
+from disorder.correlation import spin_statistics
 
 from shutil import copyfile
 
@@ -295,7 +296,7 @@ class Model:
         return signal, sigma_sq, h_range, k_range, l_range, nh, nk, nl
 
     def save_data(self, fname, signal, sigma_sq,
-                  h_range, k_range, l_range, nh, nk, nl):
+                  h_range, k_range, l_range, nh, nk, nl, operations=None):
 
         min_h, max_h = h_range
         min_k, max_k = k_range
@@ -305,8 +306,15 @@ class Model:
                            min_k, max_k, nk,
                            min_l, max_l, nl], dtype=object)
 
-        np.savez('{}-intensity.npz'.format(fname),
-                 signal=signal, sigma_sq=sigma_sq, limits=limits)
+        metadata = {} if operations is None else {
+            'roi_operations': np.asarray(operations, dtype=int).reshape(-1, 4)}
+        np.savez('{}-intensity.npz'.format(fname), signal=signal,
+                 sigma_sq=sigma_sq, limits=limits, **metadata)
+
+    def load_roi_operations(self, fname):
+        with np.load('{}-intensity.npz'.format(fname)) as saved:
+            if 'roi_operations' in saved:
+                return saved['roi_operations'].tolist()
 
     def load_region_of_interest(self, fname):
 
@@ -322,7 +330,7 @@ class Model:
 
     def rebin_parameters(self, size, minimum, maximum, centered=True):
 
-        if (size > 0):
+        if size > 1 and maximum > minimum:
             step = (maximum-minimum)/(size-1)
 
             if centered:
@@ -330,6 +338,8 @@ class Model:
                 round_max = round(maximum)
                 offset_min = int(np.round((round_min-minimum)/step, 4))
                 offset_max = int(np.round((round_max-minimum)/step, 4))
+                if offset_max == offset_min:
+                    return np.array([step]), np.array([size])
                 scale = experimental.factors(offset_max-offset_min)
                 mask = np.isclose(np.mod(1/(step*scale), 1), 0)
                 scale = scale[mask]
@@ -339,10 +349,26 @@ class Model:
             mask = step*scale <= 1
             scale = scale[mask]
 
-            steps = np.round(step*scale, 4)
             sizes = (size-1) // scale+1
-
-            return steps, sizes
+            options = []
+            for count in np.unique(sizes)[::-1]:
+                if count < 2:
+                    continue
+                try:
+                    edges = experimental.measurement_bin_edges(size, count)
+                except ValueError:
+                    continue
+                spacing = step*edges[2]/2
+                if centered and count != size:
+                    first = minimum+step*(edges[1]-1)/2
+                    last = maximum-step*(size-edges[-2]-1)/2
+                    bragg = np.arange(np.ceil(first), np.floor(last)+1)
+                    indices = (bragg-first)/spacing
+                    if not np.allclose(indices, np.rint(indices), rtol=0, atol=1e-6):
+                        continue
+                options.append((np.round(spacing, 4), count))
+            return (np.array([item[0] for item in options], dtype=float),
+                    np.array([item[1] for item in options], dtype=int))
 
         else:
             return np.array([]), np.array([])
@@ -394,11 +420,21 @@ class Model:
 
     def crop(self, array, h_slice, k_slice, l_slice):
 
-        return experimental.crop(array, h_slice, k_slice, l_slice)
+        return experimental.crop(np.ma.filled(array, np.nan), h_slice, k_slice, l_slice)
 
     def rebin(self, array, binsize):
 
         return experimental.rebin(array, binsize)
+
+    def rebin_measurements(self, signal, error_sq, binsize, ranges):
+        return experimental.rebin_measurements(signal, error_sq, binsize, ranges)
+
+    def can_rebin(self, old, new):
+        try:
+            experimental.measurement_bin_edges(old, new)
+        except ValueError:
+            return False
+        return True
 
     def crop_parameters(self, xmin, xmax, minimum, maximum, size):
 
@@ -420,19 +456,34 @@ class Model:
 
     def get_mask(self, signal, error_sq):
 
-        return experimental.mask(signal, error_sq)
+        return experimental.measurement_mask(signal, error_sq)
+
+    def mask_measurements(self, signal, error_sq):
+        invalid = self.get_mask(signal, error_sq)
+        return (np.ma.array(signal, dtype=float, mask=invalid, copy=False),
+                np.ma.array(error_sq, dtype=float, mask=invalid, copy=False))
+
+    def plot_range(self, data, norm):
+        displayed = np.ma.masked_invalid(data, copy=False)
+        if norm.lower() == 'logarithmic':
+            displayed = np.ma.masked_less_equal(displayed, 0)
+            if not displayed.count():
+                return 1., 10.
+        elif not displayed.count():
+            return 0., 1.
+        return displayed.min(), displayed.max()
 
     def get_refinement_data(self, signal, error_sq, mask):
 
-        return signal[~mask], 1/error_sq[~mask]
+        return np.ma.getdata(signal)[~mask], 1/np.ma.getdata(error_sq)[~mask]
 
     def reciprocal_space_mapping(self, h_range, k_range, l_range,
-                                 nu, nv, nw, mask):
+                                 nu, nv, nw, mask, magnetic=False):
 
         nh, nk, nl = mask.shape
 
         output = space.mapping(h_range, k_range, l_range,
-                               nh, nk, nl, nu, nv, nw)
+                               nh, nk, nl, nu, nv, nw, magnetic=magnetic)
 
         h, k, l, H, K, L, \
         indices, inverses, operators = output
@@ -846,9 +897,9 @@ class Model:
         np.savetxt(fname, np.column_stack(data), delimiter=',',
                    fmt='%s', header=header)
 
-    def save_correlations_3d(self, fname, data, label):
+    def save_correlations_3d(self, fname, data, label, standard_errors=None):
 
-        experimental.correlations(fname, data, label)
+        experimental.correlations(fname, data, label, standard_errors)
 
     def save_intensity_1d(self, fname, Q, data):
 
@@ -860,7 +911,15 @@ class Model:
 
     def magnetic_intensity_1d(self, fname, run, occupancy,
                               U11, U22, U33, U23, U13, U12, rx, ry, rz, atm,
-                              Q_range, nQ, A, D, nu, nv, nw, g, mask):
+                              Q_range, nQ, A, D, nu, nv, nw, g, mask,
+                              components=False):
+        """Optionally return total and coherent powder intensities for one run.
+
+        The coherent component uses the mean moment of each basis site over
+        translations of the supplied unit cell, with the same finite-size
+        powder kernel as the total. Magnetic superstructure peaks require a
+        unit cell containing that order to enter this component.
+        """
 
         Sx, Sy, Sz = self.load_magnetic(fname, run)
 
@@ -876,11 +935,16 @@ class Model:
 
         Q = np.linspace(Q_range[0], Q_range[1], nQ)
 
-        I_calc = powder.magnetic(Sx, Sy, Sz, occupancy,
-                                 U11, U22, U33, U23, U13, U12,
-                                 rx, ry, rz, atm, Q, A, D, nu, nv, nw, g)
+        args = (occupancy, U11, U22, U33, U23, U13, U12,
+                rx, ry, rz, atm, Q, A, D, nu, nv, nw, g)
+        total = powder.magnetic(Sx, Sy, Sz, *args)
+        if not components:
+            return total
 
-        return I_calc
+        n_cells = nu*nv*nw
+        coherent_spins = [np.tile(s.reshape(n_cells, -1).mean(axis=0), n_cells)
+                          for s in (Sx, Sy, Sz)]
+        return total, powder.magnetic(*coherent_spins, *args)
 
     def occupational_intensity_1d(self, fname, run, occupancy,
                                   U11, U22, U33, U23, U13, U12, rx, ry, rz,
@@ -1044,7 +1108,8 @@ class Model:
                             boxes, i_dft, inverses, i_mask, i_unmask,
                             acc_moves, acc_temps, rej_moves, rej_temps, chi_sq,
                             energy, temperature, scale, level, constant, fixed,
-                            heisenberg, nh, nk, nl, nu, nv, nw, n_atm, n, N):
+                            heisenberg, nh, nk, nl, nu, nv, nw, n_atm, n, N,
+                            spin_axes=None):
 
         refinement.magnetic(Sx, Sy, Sz, Qx_norm, Qy_norm, Qz_norm,
                             Sx_k, Sy_k, Sz_k,
@@ -1064,7 +1129,8 @@ class Model:
                             boxes, i_dft, inverses, i_mask, i_unmask,
                             acc_moves, acc_temps, rej_moves, rej_temps, chi_sq,
                             energy, temperature, scale, level, constant, fixed,
-                            heisenberg, nh, nk, nl, nu, nv, nw, n_atm, n, N)
+                            heisenberg, nh, nk, nl, nu, nv, nw, n_atm, n, N,
+                            spin_axes)
 
     def occupational_refinement(self, A_r, A_k, A_k_orig, A_k_cand,
                                 F, F_orig, F_cand,
@@ -1138,17 +1204,20 @@ class Model:
                               isotropic, p, nh, nk, nl,
                               nu, nv, nw, n_atm, n, N)
 
-    def correlation_statistics(self, corr):
+    def correlation_statistics(self, corr, magnetic=False):
+
+        if magnetic:
+            return spin_statistics(corr, variance_of_mean=True)
 
         runs = np.shape(corr)[0]
 
         return np.mean(corr, axis=0), np.std(corr, axis=0)**2/runs,
 
     def vector_correlations_1d(self, Vx, Vy, Vz, rx, ry, rz, atms,
-                               nu, nv, nw, A, fract, tol):
+                               nu, nv, nw, A, fract, tol, average=False):
 
         data = correlations.vector1d(Vx, Vy, Vz, rx, ry, rz, atms,
-                                     nu, nv, nw, A, fract, tol)
+                                     nu, nv, nw, A, fract, tol, average=average)
 
         corr1d, coll1d, corr1d_, coll1d_, d, atm_pair1d = data
 
@@ -1178,10 +1247,12 @@ class Model:
         return correlations.average1d(arrays, d, atm_pair1d, tol)
 
     def vector_correlations_3d(self, Ux, Uy, Uz, rx, ry, rz, atms,
-                               nu, nv, nw, A, fract, tol):
+                               nu, nv, nw, A, fract, tol, average=False,
+                               laue=None):
 
         data = correlations.vector3d(Ux, Uy, Uz, rx, ry, rz, atms,
-                                     nu, nv, nw, A, fract, tol)
+                                     nu, nv, nw, A, fract, tol,
+                                     average=average, laue=laue)
 
         corr3d, coll3d, corr3d_, coll3d_, dx, dy, dz, atm_pair3d = data
 
@@ -1236,13 +1307,32 @@ class Model:
         np.save('{}-correlations-1d-d.npy'.format(fname), d)
         np.save('{}-correlations-1d-pair.npy'.format(fname), atm_pair)
 
+    def _save_vector_variances(self, fname, dim, corr_var, coll_var, magnetic):
+        if magnetic:
+            np.save(f'{fname}-magnetic-{dim}-mean-variances.npy',
+                    np.stack((corr_var, coll_var)))
+        else:
+            np.save(f'{fname}-correlations-{dim}-error.npy', corr_var)
+            np.save(f'{fname}-collinearity-{dim}-error.npy', coll_var)
+
+    def _load_vector_variances(self, fname, dim, magnetic, shape):
+        if magnetic:
+            path = f'{fname}-magnetic-{dim}-mean-variances.npy'
+            if os.path.exists(path):
+                return np.load(path)
+            # Legacy files store marginal population variances / runs. The
+            # covariance of grouped bins cannot be recovered from those fields.
+            return np.full((2, *shape), np.nan)
+        return (np.load(f'{fname}-correlations-{dim}-error.npy'),
+                np.load(f'{fname}-collinearity-{dim}-error.npy'))
+
     def save_vector_1d(self, fname, corr, coll, sigma_sq_corr, sigma_sq_coll,
-                       d, atm_pair):
+                       d, atm_pair, magnetic=False):
 
         np.save('{}-correlations-1d.npy'.format(fname), corr)
         np.save('{}-collinearity-1d.npy'.format(fname), coll)
-        np.save('{}-correlations-1d-error.npy'.format(fname), sigma_sq_corr)
-        np.save('{}-collinearity-1d-error.npy'.format(fname), sigma_sq_coll)
+        self._save_vector_variances(fname, '1d', sigma_sq_corr, sigma_sq_coll,
+                                    magnetic)
         np.save('{}-correlations-1d-d.npy'.format(fname), d)
         np.save('{}-correlations-1d-pair.npy'.format(fname), atm_pair)
 
@@ -1256,12 +1346,12 @@ class Model:
         np.save('{}-correlations-3d-pair.npy'.format(fname), atm_pair)
 
     def save_vector_3d(self, fname, corr, coll, sigma_sq_corr, sigma_sq_coll,
-                       dx, dy, dz, atm_pair):
+                       dx, dy, dz, atm_pair, magnetic=False):
 
         np.save('{}-correlations-3d.npy'.format(fname), corr)
         np.save('{}-collinearity-3d.npy'.format(fname), coll)
-        np.save('{}-correlations-3d-error.npy'.format(fname), sigma_sq_corr)
-        np.save('{}-collinearity-3d-error.npy'.format(fname), sigma_sq_coll)
+        self._save_vector_variances(fname, '3d', sigma_sq_corr, sigma_sq_coll,
+                                    magnetic)
         np.save('{}-correlations-3d-dx.npy'.format(fname), dx)
         np.save('{}-correlations-3d-dy.npy'.format(fname), dy)
         np.save('{}-correlations-3d-dz.npy'.format(fname), dz)
@@ -1276,12 +1366,12 @@ class Model:
 
         return corr, sigma_sq_corr, d, atm_pair
 
-    def load_vector_1d(self, fname):
+    def load_vector_1d(self, fname, magnetic=False):
 
         corr = np.load('{}-correlations-1d.npy'.format(fname))
         coll = np.load('{}-collinearity-1d.npy'.format(fname))
-        sigma_sq_corr = np.load('{}-correlations-1d-error.npy'.format(fname))
-        sigma_sq_coll = np.load('{}-collinearity-1d-error.npy'.format(fname))
+        sigma_sq_corr, sigma_sq_coll = self._load_vector_variances(
+            fname, '1d', magnetic, corr.shape)
         d = np.load('{}-correlations-1d-d.npy'.format(fname))
         atm_pair = np.load('{}-correlations-1d-pair.npy'.format(fname))
 
@@ -1298,12 +1388,12 @@ class Model:
 
         return corr, sigma_sq_corr, dx, dy, dz, atm_pair
 
-    def load_vector_3d(self, fname):
+    def load_vector_3d(self, fname, magnetic=False):
 
         corr = np.load('{}-correlations-3d.npy'.format(fname))
         coll = np.load('{}-collinearity-3d.npy'.format(fname))
-        sigma_sq_corr = np.load('{}-correlations-3d-error.npy'.format(fname))
-        sigma_sq_coll = np.load('{}-collinearity-3d-error.npy'.format(fname))
+        sigma_sq_corr, sigma_sq_coll = self._load_vector_variances(
+            fname, '3d', magnetic, corr.shape)
         dx = np.load('{}-correlations-3d-dx.npy'.format(fname))
         dy = np.load('{}-correlations-3d-dy.npy'.format(fname))
         dz = np.load('{}-correlations-3d-dz.npy'.format(fname))

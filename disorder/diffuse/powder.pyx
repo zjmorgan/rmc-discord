@@ -17,6 +17,20 @@ from disorder.material import crystal, tables
 
 import os
 
+cdef inline double _magnetic_pair(double qr, double a, double b) noexcept nogil:
+    cdef double qr_sq = qr*qr
+    cdef double sinc, angular
+
+    # Evaluate the powder kernels by their Taylor series near Qr = 0.
+    if qr_sq < 1e-4:
+        sinc = 1.0-qr_sq*(1.0/6.0-qr_sq*(1.0/120.0-qr_sq/5040.0))
+        angular = 1.0/3.0-qr_sq*(1.0/30.0-qr_sq*(1.0/840.0-qr_sq/45360.0))
+    else:
+        sinc = sin(qr)/qr
+        angular = (sinc-cos(qr))/qr_sq
+
+    return a*sinc+b*angular
+
 @cython.binding(True)
 def magnetic(double [::1] Sx,
              double [::1] Sy,
@@ -198,11 +212,9 @@ def magnetic(double [::1] Sx,
 
     r_ij_np = np.sqrt(rx_ij_np**2+ry_ij_np**2+rz_ij_np**2)
 
-    ks_np = np.mod(is_np[:,0], n_atm)
-    ls_np = np.mod(js_np[:,0], n_atm)
-
-    k_np = np.mod(i_np[:,0], n_atm)
-    l_np = np.mod(j_np[:,0], n_atm)
+    # Coincident pairs have zero projections and an isotropic Qr = 0 limit.
+    rs_project = np.where(rs_ij_np == 0, 1.0, rs_ij_np)
+    r_project = np.where(r_ij_np == 0, 1.0, r_ij_np)
 
     Ss_i_dot_Ss_j_np = Sx_np[is_np]*Sx_np[js_np]\
                      + Sy_np[is_np]*Sy_np[js_np]\
@@ -214,19 +226,19 @@ def magnetic(double [::1] Sx,
 
     Ss_i_dot_rs_ij_np = ((Sx_np[is_np]*rx_s_ij_np+\
                           Sy_np[is_np]*ry_s_ij_np+\
-                          Sz_np[is_np]*rz_s_ij_np)/rs_ij_np)
+                          Sz_np[is_np]*rz_s_ij_np)/rs_project)
 
     S_i_dot_r_ij_np = ((Sx_np[i_np]*rx_ij_np+\
                         Sy_np[i_np]*ry_ij_np+\
-                        Sz_np[i_np]*rz_ij_np)/r_ij_np)
+                        Sz_np[i_np]*rz_ij_np)/r_project)
 
     Ss_j_dot_rs_ij_np = ((Sx_np[js_np]*rx_s_ij_np+\
                           Sy_np[js_np]*ry_s_ij_np+\
-                          Sz_np[js_np]*rz_s_ij_np)/rs_ij_np)
+                          Sz_np[js_np]*rz_s_ij_np)/rs_project)
 
     S_j_dot_r_ij_np = ((Sx_np[j_np]*rx_ij_np+\
                         Sy_np[j_np]*ry_ij_np+\
-                        Sz_np[j_np]*rz_ij_np)/r_ij_np)
+                        Sz_np[j_np]*rz_ij_np)/r_project)
 
     Ss_i_dot_rs_ij_Ss_j_dot_rs_ij_np = Ss_i_dot_rs_ij_np*Ss_j_dot_rs_ij_np
 
@@ -242,13 +254,13 @@ def magnetic(double [::1] Sx,
 
     cdef double [:,::1] B_ij = 3*S_i_dot_r_ij_S_j_dot_r_ij_np-S_i_dot_S_j_np
 
-    cdef long [::1] ks = ks_np.astype(int)
-    cdef long [::1] ls = ls_np.astype(int)
+    cdef Py_ssize_t [::1] ks = i_atms.astype(np.intp)
+    cdef Py_ssize_t [::1] ls = j_atms.astype(np.intp)
 
-    cdef long [::1] k = k_np.astype(int)
-    cdef long [::1] l = l_np.astype(int)
+    cdef Py_ssize_t [::1] k = i_atm.astype(np.intp)
+    cdef Py_ssize_t [::1] l = j_atm.astype(np.intp)
 
-    cdef long [::1] n = n_np.astype(int)
+    cdef Py_ssize_t [::1] n = n_np.astype(np.intp)
 
     cdef double [:,::1] rs_ij = rs_ij_np
     cdef double [:,::1] r_ij = r_ij_np
@@ -263,7 +275,7 @@ def magnetic(double [::1] Sx,
     cdef Py_ssize_t n_types = n_atm*n_atm
     cdef Py_ssize_t n_type = n_atm*(n_atm-1)//2
 
-    cdef double Qr_ij, a_ij, b_ij
+    cdef double Qr_ij
 
     cdef double [::1] Uxx = np.zeros(n_atm, dtype=float)
     cdef double [::1] Uyy = np.zeros(n_atm, dtype=float)
@@ -277,6 +289,7 @@ def magnetic(double [::1] Sx,
     cdef double occ_k, occ_l, occ_n
 
     cdef double ff_k, ff_l, ff_n
+    cdef double spin_sq
 
     cdef double dw_k, dw_l, dw_n
 
@@ -422,11 +435,8 @@ def magnetic(double [::1] Sx,
             for p in prange(n_pairs, nogil=True):
 
                 Qr_ij = Q[q]*rs_ij[a,p]
-
-                a_ij = sin(Qr_ij)/Qr_ij
-                b_ij = (a_ij-cos(Qr_ij))/(Qr_ij*Qr_ij)
-
-                value += factors*(As_ij[a,p]*a_ij+Bs_ij[a,p]*b_ij)*mult_s[p]
+                value += factors*_magnetic_pair(Qr_ij, As_ij[a,p],
+                                                Bs_ij[a,p])*mult_s[p]
 
         for a in range(n_type):
 
@@ -481,11 +491,8 @@ def magnetic(double [::1] Sx,
             for p in prange(n_pair, nogil=True):
 
                 Qr_ij = Q[q]*r_ij[a,p]
-
-                a_ij = sin(Qr_ij)/Qr_ij
-                b_ij = (a_ij-cos(Qr_ij))/(Qr_ij*Qr_ij)
-
-                value += factors*(A_ij[a,p]*a_ij+B_ij[a,p]*b_ij)*mult[p]
+                value += factors*_magnetic_pair(Qr_ij, A_ij[a,p],
+                                                B_ij[a,p])*mult[p]
 
         summation[q] = value
 
@@ -526,7 +533,8 @@ def magnetic(double [::1] Sx,
             f_n_real = f_n.real
             f_n_imag = f_n.imag
 
-            value += 2.0*(f_n_real*f_n_real+f_n_imag*f_n_imag)/3.0
+            spin_sq = Sx[p]*Sx[p]+Sy[p]*Sy[p]+Sz[p]*Sz[p]
+            value += 2.0*(f_n_real*f_n_real+f_n_imag*f_n_imag)*spin_sq/3.0
 
         auto[q] = value
 

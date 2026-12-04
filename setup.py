@@ -120,6 +120,7 @@ setup(
                      'graphical/*.png',
                      'diffuse/*.pxd',
                      'diffuse/*.pyx',
+                     'correlation/*.pyx',
                      'material/*.pxd',
                      'material/*.pyx',
                      'tests/diffuse/*.pyx',

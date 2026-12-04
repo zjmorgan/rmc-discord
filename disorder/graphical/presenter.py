@@ -20,6 +20,7 @@ class Presenter:
         self.fname = ''
         self.fname_cif = ''
         self.fname_exp = ''
+        self.experiment_operations = []
 
         self.view.new_triggered(self.new_application)
         self.view.save_as_triggered(self.save_as_application)
@@ -193,8 +194,8 @@ class Presenter:
             self.model.save_crystal(self.fname_cif, self.fname+'.cif')
 
         if (self.view.get_experiment_table_row_count() > 0):
-            signal_raw = self.signal_raw_m.data
-            error_sq_raw = self.error_sq_raw_m.data
+            signal_raw = np.ma.filled(self.signal_raw_m, np.nan)
+            error_sq_raw = np.ma.filled(self.error_sq_raw_m, np.nan)
 
             h_range = self.h_range_raw_m
             k_range = self.k_range_raw_m
@@ -203,9 +204,11 @@ class Presenter:
             nh, nk, nl = self.nh_raw_m, self.nk_raw_m, self.nl_raw_m
 
             self.model.save_data(self.fname, signal_raw, error_sq_raw,
-                                 h_range, k_range, l_range, nh, nk, nl)
+                                 h_range, k_range, l_range, nh, nk, nl,
+                                 self.experiment_operations)
 
-            signal, error_sq = self.signal_m.data, self.error_sq_m.data
+            signal = np.ma.filled(self.signal_m, np.nan)
+            error_sq = np.ma.filled(self.error_sq_m, np.nan)
 
             self.model.save_region_of_interest(self.fname, signal, error_sq)
 
@@ -215,7 +218,8 @@ class Presenter:
                 self.model.save_vector_1d(self.fname, self.corr1d, self.coll1d,
                                           self.sigma_sq_corr1d,
                                           self.sigma_sq_coll1d, self.d,
-                                          self.atm_pair1d)
+                                          self.atm_pair1d,
+                                          magnetic=disorder == 'Moment')
             else:
                 self.model.save_scalar_1d(self.fname, self.corr1d,
                                           self.sigma_sq_corr1d, self.d,
@@ -228,7 +232,8 @@ class Presenter:
                                           self.sigma_sq_corr3d,
                                           self.sigma_sq_coll3d,
                                           self.dx, self.dy, self.dz,
-                                          self.atm_pair3d)
+                                          self.atm_pair3d,
+                                          magnetic=disorder == 'Moment')
             else:
                 self.model.save_scalar_3d(self.fname, self.corr3d,
                                           self.sigma_sq_corr3d,
@@ -268,9 +273,9 @@ class Presenter:
                 self.fname_cif = fname+'.cif'
             if (self.view.get_experiment_table_row_count() > 0):
                 self.load_data_thread('{}-intensity.npz'.format(fname), None)
+                self.experiment_operations = self.model.load_roi_operations(fname)
                 signal, error_sq =self.model.load_region_of_interest(fname)
-                self.signal_m = self.model.mask_array(signal)
-                self.error_sq_m = self.model.mask_array(error_sq)
+                self.signal_m, self.error_sq_m = self.model.mask_measurements(signal, error_sq)
                 self.view.format_experiment_table()
                 self.view.format_recalculation_1d_table()
                 self.view.format_recalculation_3d_table()
@@ -319,9 +324,10 @@ class Presenter:
             if (self.view.get_pairs_1d_table_row_count() > 0):
                 disorder = self.view.get_correlations_1d()
                 if (disorder != 'Occupancy'):
-                    self.corr1d, self.coll1d,
+                    self.corr1d, self.coll1d, \
                     self.sigma_sq_corr1d, self.sigma_sq_coll1d, self.d, \
-                    self.atm_pair1d = self.model.load_vector_1d(self.fname)
+                    self.atm_pair1d = self.model.load_vector_1d(
+                        self.fname, magnetic=disorder == 'Moment')
                 else:
                     self.corr1d, self.sigma_sq_corr1d, self.d, \
                     self.atm_pair1d = self.model.load_scalar_1d(self.fname)
@@ -336,7 +342,8 @@ class Presenter:
                     self.corr3d, self.coll3d, \
                     self.sigma_sq_corr3d, self.sigma_sq_coll3d, \
                     self.dx, self.dy, self.dz, \
-                    self.atm_pair3d = self.model.load_vector_3d(self.fname)
+                    self.atm_pair3d = self.model.load_vector_3d(
+                        self.fname, magnetic=disorder == 'Moment')
                 else:
                      self.corr3d, self.sigma_sq_corr3d, \
                      self.dx, self.dy, self.dz, \
@@ -565,6 +572,11 @@ class Presenter:
                         data = self.d, self.corr1d, self.atm_pair1d
                         header = 'd,corr,pair'
 
+                if disorder == 'Moment':
+                    data += (np.sqrt(self.sigma_sq_corr1d),
+                             np.sqrt(self.sigma_sq_coll1d))
+                    header += ',corr_sem,coll_sem'
+
                 self.model.save_correlations_1d(filename, data, header)
 
     def save_correlations_VTK(self):
@@ -598,7 +610,12 @@ class Presenter:
                                self.corr3d, self.atm_pair3d
                         label = 'scalar-pair'
 
-                self.model.save_correlations_3d(filename, data, label)
+                standard_errors = None
+                if disorder == 'Moment':
+                    standard_errors = (np.sqrt(self.sigma_sq_corr3d),
+                                       np.sqrt(self.sigma_sq_coll3d))
+                self.model.save_correlations_3d(filename, data, label,
+                                                standard_errors)
 
     def save_intens_CSV(self):
 
@@ -644,7 +661,7 @@ class Presenter:
                 k = np.linspace(min_k, max_k, nk)
                 l = np.linspace(min_l, max_l, nl)
 
-                h, k, l = np.meshgrid(h,k,l)
+                h, k, l = np.meshgrid(h, k, l, indexing='ij')
 
                 intensity = self.intensity
                 B, T = self.B, self.T
@@ -1261,8 +1278,9 @@ class Presenter:
         else:
             self.exp_arr_m = self.error_sq_m
 
-        self.view.set_min_exp(self.exp_arr_m.min())
-        self.view.set_max_exp(self.exp_arr_m.max())
+        lower, upper = self.model.plot_range(self.exp_arr_m, self.view.get_norm_exp())
+        self.view.set_min_exp(lower)
+        self.view.set_max_exp(upper)
 
         self.draw_plot_exp()
 
@@ -1291,11 +1309,11 @@ class Presenter:
 
         if (col == 1):
             size = int(text)
-            n = self.model.size_value(minimum, maximum, step)
+            n = self.signal_m.shape[row]
             if   (row == 0): binning[0] = n
             elif (row == 1): binning[1] = n
             elif (row == 2): binning[2] = n
-            if (size < n and size > 1):
+            if 1 < size < n and self.model.can_rebin(n, size):
                 self.rebin(data)
             else:
                 self.view.set_experiment_binning_h(binning[0], min_h, max_h)
@@ -1383,16 +1401,18 @@ class Presenter:
 
         binsize = [nh, nk, nl]
 
-        self.signal_m = self.model.rebin(signal, binsize)
-        self.error_sq_m = self.model.rebin(error_sq, binsize)
+        ranges = [[min_h, max_h], [min_k, max_k], [min_l, max_l]]
+        old_shape = signal.shape
+        signal, error_sq, ranges = self.model.rebin_measurements(
+            signal, error_sq, binsize, ranges)
+        if self.experiment_operations is not None:
+            self.experiment_operations.extend(
+                (axis, 0, old, new) for axis, (old, new)
+                in enumerate(zip(old_shape, binsize)) if old != new)
 
-        signal = self.signal_m
-        error_sq = self.error_sq_m
+        self.signal_m, self.error_sq_m = self.model.mask_measurements(signal, error_sq)
 
-        self.signal_m = self.model.mask_array(signal)
-        self.error_sq_m = self.model.mask_array(error_sq)
-
-        return nh, nk, nl, min_h, min_k, min_l, max_h, max_k, max_l
+        return (nh, nk, nl, *(r[0] for r in ranges), *(r[1] for r in ranges))
 
     def rebin_process_output(self, data):
 
@@ -1443,14 +1463,18 @@ class Presenter:
         k_slice = [ik_min, ik_max+1]
         l_slice = [il_min, il_max+1]
 
+        if self.experiment_operations is not None:
+            for axis, (start, stop) in enumerate((h_slice, k_slice, l_slice)):
+                if start != 0 or stop != signal.shape[axis]:
+                    self.experiment_operations.append((axis,start,stop,stop-start))
+
         self.signal_m = self.model.crop(signal, h_slice, k_slice, l_slice)
         self.error_sq_m = self.model.crop(error_sq, h_slice, k_slice, l_slice)
 
         signal = self.signal_m
         error_sq = self.error_sq_m
 
-        self.signal_m = self.model.mask_array(signal)
-        self.error_sq_m = self.model.mask_array(error_sq)
+        self.signal_m, self.error_sq_m = self.model.mask_measurements(signal, error_sq)
 
         min_h = self.model.slice_value(h_range[0], h_range[1], nh, ih_min)
         min_k = self.model.slice_value(k_range[0], k_range[1], nk, ik_min)
@@ -1644,6 +1668,7 @@ class Presenter:
 
         self.signal_m = self.signal_raw_m.copy()
         self.error_sq_m = self.error_sq_raw_m.copy()
+        self.experiment_operations = []
 
         nh, nk, nl = self.nh_raw_m, self.nk_raw_m, self.nl_raw_m
 
@@ -1671,8 +1696,29 @@ class Presenter:
 
     def cropbin(self, h_range, k_range, l_range, binsize):
 
-        signal = self.signal_m
-        error_sq = self.error_sq_m
+        signal = self.signal_raw_m
+        error_sq = self.error_sq_raw_m
+
+        if self.experiment_operations is not None:
+            operations = [op for op in self.experiment_operations
+                          if binsize[op[0]] != signal.shape[op[0]]]
+            ranges = [self.h_range_raw_m, self.k_range_raw_m, self.l_range_raw_m]
+            for axis, start, stop, count in operations:
+                coords = np.linspace(*ranges[axis], signal.shape[axis])
+                ranges[axis] = [coords[start], coords[stop-1]]
+                slices = [slice(None)]*3
+                slices[axis] = slice(start,stop)
+                signal = signal[tuple(slices)]
+                error_sq = error_sq[tuple(slices)]
+                if count != stop-start:
+                    sizes = list(signal.shape)
+                    sizes[axis] = count
+                    signal, error_sq, ranges = self.model.rebin_measurements(
+                        signal, error_sq, sizes, ranges)
+            self.experiment_operations = operations
+            # Punching edits the processed array in place. Keep the raw ROI separate.
+            self.signal_m, self.error_sq_m = signal.copy(), error_sq.copy()
+            return ranges
 
         nh_raw, nk_raw, nl_raw = self.nh_raw_m, self.nk_raw_m, self.nl_raw_m
 
@@ -1702,146 +1748,65 @@ class Presenter:
         k_slice = [ik_min, ik_max+1]
         l_slice = [il_min, il_max+1]
 
-        self.signal_m = self.model.crop(signal, h_slice, k_slice, l_slice)
-        self.error_sq_m = self.model.crop(error_sq, h_slice, k_slice, l_slice)
-
-        signal = self.signal_m
-        error_sq = self.error_sq_m
-
-        self.signal_m = self.model.rebin(signal, binsize)
-        self.error_sq_m = self.model.rebin(error_sq, binsize)
+        # Older projects saved ROI arrays without their original bin membership.
+        # Reconstruct the selected source interval from the saved crop limits.
+        signal = self.model.crop(signal, h_slice, k_slice, l_slice)
+        error_sq = self.model.crop(error_sq, h_slice, k_slice, l_slice)
+        ranges = []
+        for limits, n, bounds in zip((h_range_raw,k_range_raw,l_range_raw),
+                                     (nh_raw,nk_raw,nl_raw),(h_slice,k_slice,l_slice)):
+            axis_values = np.linspace(*limits, n)
+            ranges.append([axis_values[bounds[0]],axis_values[bounds[1]-1]])
+        self.signal_m, self.error_sq_m, ranges = self.model.rebin_measurements(
+            signal, error_sq, binsize, ranges)
+        self.experiment_operations = [
+            (axis, start, stop, count)
+            for axis, ((start, stop), count, original) in enumerate(zip(
+                (h_slice,k_slice,l_slice), binsize, (nh_raw,nk_raw,nl_raw)))
+            if start or stop != original or count != original]
+        return ranges
 
     def reset_data_h(self):
-
-        self.view.enable_cropbin_signals(False)
-        self.view.block_experiment_table_signals()
-
-        dk, nk, min_k, max_k = self.view.get_experiment_binning_k()
-        dl, nl, min_l, max_l = self.view.get_experiment_binning_l()
-
-        self.view.clear_experiment_table()
-
-        self.signal_m = self.signal_raw_m.copy()
-        self.error_sq_m = self.error_sq_raw_m.copy()
-
-        nh = self.nh_raw_m
-
-        min_h, max_h = self.h_range_raw_m
-
-        self.cropbin([min_h, max_h], [min_k, max_k],
-                     [min_l, max_l], [nh, nk, nl])
-
-        signal = self.signal_m
-        error_sq = self.error_sq_m
-
-        self.signal_m = self.model.mask_array(signal)
-        self.error_sq_m = self.model.mask_array(error_sq)
-
-        self.view.create_experiment_table()
-
-        self.view.set_experiment_binning_h(nh, min_h, max_h)
-        self.view.set_experiment_binning_k(nk, min_k, max_k)
-        self.view.set_experiment_binning_l(nl, min_l, max_l)
-
-        self.view.format_experiment_table()
-
-        self.populate_binning()
-        self.populate_cropping()
-        self.populate_slicing()
-
-        self.connect_experiment_table_signals()
-        self.view.format_experiment_table()
-
-        self.view.enable_cropbin_signals(True)
-        self.view.unblock_experiment_table_signals()
+        self.reset_experiment_region(0)
 
     def reset_data_k(self):
-
-        self.view.enable_cropbin_signals(False)
-        self.view.block_experiment_table_signals()
-
-        dh, nh, min_h, max_h = self.view.get_experiment_binning_h()
-        dl, nl, min_l, max_l = self.view.get_experiment_binning_l()
-
-        self.view.clear_experiment_table()
-
-        self.signal_m = self.signal_raw_m.copy()
-        self.error_sq_m = self.error_sq_raw_m.copy()
-
-        nk = self.nk_raw_m
-
-        min_k, max_k = self.k_range_raw_m
-
-        self.cropbin([min_h, max_h], [min_k, max_k],
-                     [min_l, max_l], [nh, nk, nl])
-
-        signal = self.signal_m
-        error_sq = self.error_sq_m
-
-        self.signal_m = self.model.mask_array(signal)
-        self.error_sq_m = self.model.mask_array(error_sq)
-
-        self.view.create_experiment_table()
-
-        self.view.set_experiment_binning_h(nh, min_h, max_h)
-        self.view.set_experiment_binning_k(nk, min_k, max_k)
-        self.view.set_experiment_binning_l(nl, min_l, max_l)
-
-        self.view.format_experiment_table()
-
-        self.populate_binning()
-        self.populate_cropping()
-        self.populate_slicing()
-
-        self.connect_experiment_table_signals()
-        self.view.format_experiment_table()
-
-        self.view.enable_cropbin_signals(True)
-        self.view.unblock_experiment_table_signals()
+        self.reset_experiment_region(1)
 
     def reset_data_l(self):
+        self.reset_experiment_region(2)
 
-        self.view.enable_cropbin_signals(False)
+    def reset_experiment_region(self, axis=None):
+        settings = (self.view.get_experiment_binning_h(),
+                    self.view.get_experiment_binning_k(),
+                    self.view.get_experiment_binning_l())
+        sizes = [s[1] for s in settings]
+        limits = [s[2:] for s in settings]
+        if axis is not None:
+            sizes[axis] = self.signal_raw_m.shape[axis]
+            limits[axis] = (self.h_range_raw_m,self.k_range_raw_m,self.l_range_raw_m)[axis]
+
+        try:
+            ranges = self.cropbin(*limits, sizes)
+        except ValueError as error:
+            self.view.show_binning_error(str(error))
+            return
+        self.signal_m, self.error_sq_m = self.model.mask_measurements(
+            self.signal_m, self.error_sq_m)
+
         self.view.block_experiment_table_signals()
-
-        dh, nh, min_h, max_h = self.view.get_experiment_binning_h()
-        dk, nk, min_k, max_k = self.view.get_experiment_binning_k()
-
-        self.view.clear_experiment_table()
-
-        self.signal_m = self.signal_raw_m.copy()
-        self.error_sq_m = self.error_sq_raw_m.copy()
-
-        nl = self.nl_raw_m
-
-        min_l, max_l = self.l_range_raw_m
-
-        self.cropbin([min_h, max_h], [min_k, max_k],
-                     [min_l, max_l], [nh, nk, nl])
-
-        signal = self.signal_m
-        error_sq = self.error_sq_m
-
-        self.signal_m = self.model.mask_array(signal)
-        self.error_sq_m = self.model.mask_array(error_sq)
-
-        self.view.create_experiment_table()
-
-        self.view.set_experiment_binning_h(nh, min_h, max_h)
-        self.view.set_experiment_binning_k(nk, min_k, max_k)
-        self.view.set_experiment_binning_l(nl, min_l, max_l)
-
-        self.view.format_experiment_table()
-
-        self.populate_binning()
-        self.populate_cropping()
-        self.populate_slicing()
-
-        self.connect_experiment_table_signals()
-        self.view.format_experiment_table()
-
-        self.view.enable_cropbin_signals(True)
-        self.view.unblock_experiment_table_signals()
+        try:
+            for setter, size, bounds in zip(
+                    (self.view.set_experiment_binning_h,
+                     self.view.set_experiment_binning_k,
+                     self.view.set_experiment_binning_l), sizes, ranges):
+                setter(size, *bounds)
+            self.view.format_experiment_table()
+            self.populate_binning()
+            self.populate_cropping()
+            self.populate_slicing()
+        finally:
+            self.view.unblock_experiment_table_signals()
+        self.redraw_plot_exp()
 
     def punch_thread(self, callback):
 
@@ -1873,8 +1838,7 @@ class Presenter:
         signal = self.signal_m
         error_sq = self.error_sq_m
 
-        self.signal_m = self.model.mask_array(signal)
-        self.error_sq_m = self.model.mask_array(error_sq)
+        self.signal_m, self.error_sq_m = self.model.mask_measurements(signal, error_sq)
 
     def punch_complete(self):
 
@@ -1892,28 +1856,7 @@ class Presenter:
         self.threadpool.start(self.punch_data)
 
     def reset_punch(self):
-
-        self.view.enable_cropbin_signals(False)
-
-        self.signal_m = self.signal_raw_m.copy()
-        self.error_sq_m = self.error_sq_raw_m.copy()
-
-        dh, nh, min_h, max_h = self.view.get_experiment_binning_h()
-        dk, nk, min_k, max_k = self.view.get_experiment_binning_k()
-        dl, nl, min_l, max_l = self.view.get_experiment_binning_l()
-
-        self.cropbin([min_h, max_h], [min_k, max_k],
-                     [min_l, max_l], [nh, nk, nl])
-
-        signal = self.signal_m
-        error_sq = self.error_sq_m
-
-        self.signal_m = self.model.mask_array(signal)
-        self.error_sq_m = self.model.mask_array(error_sq)
-
-        self.redraw_plot_exp()
-
-        self.view.enable_cropbin_signals(True)
+        self.reset_experiment_region()
 
     def populate_recalculation_1d_table(self):
 
@@ -1974,11 +1917,11 @@ class Presenter:
         signal, error_sq, \
         h_range, k_range, l_range, nh, nk, nl = self.model.load_data(name)
 
-        self.signal_m = self.model.mask_array(signal)
-        self.error_sq_m = self.model.mask_array(error_sq)
+        self.signal_m, self.error_sq_m = self.model.mask_measurements(signal, error_sq)
 
         self.signal_raw_m = self.signal_m.copy()
         self.error_sq_raw_m = self.error_sq_m.copy()
+        self.experiment_operations = []
 
         self.h_range_raw_m = h_range.copy()
         self.k_range_raw_m = k_range.copy()
@@ -2194,7 +2137,8 @@ class Presenter:
         i_unmask = self.model.reciprocal_space_mapping(h_range,
                                                        k_range,
                                                        l_range,
-                                                       nu, nv, nw, mask)
+                                                       nu, nv, nw, mask,
+                                                       magnetic=self.view.get_disorder_mag())
 
         self.h, self.k, self.l = h, k, l
         self.H, self.K, self.L = H, K, L
@@ -2305,7 +2249,7 @@ class Presenter:
 
         self.refinement_m = self.model.mask_array(self.I_obs)
 
-    def refinement_statistics(self):
+    def refinement_statistics(self, prefactor=None):
 
         self.acc_moves = []
         self.acc_temps = []
@@ -2314,7 +2258,7 @@ class Presenter:
 
         self.chi_sq = [np.inf]
         self.energy = []
-        self.temperature = [self.view.get_prefactor()]
+        self.temperature = [self.view.get_prefactor() if prefactor is None else prefactor]
         self.scale = []
         self.level = []
 
@@ -2468,30 +2412,32 @@ class Presenter:
         batch = self.batch
         runs = self.runs
         cycles = self.cycles
+        prefactor = self.temperature[0]
 
         for b in range(batch, runs):
+
+            if b != batch or (b > 0 and (self.iteration == 0 or self.progress == 100)):
+                self.iteration = 0
+                self.initialize_disorder()
+                self.initialize_intensity()
+                self.refinement_statistics(prefactor)
 
             if self.magnetic: self.initialize_magnetic()
             if self.occupational: self.initialize_occupational()
             if self.displacive: self.initialize_displacive()
 
-            n = cycles // 1
-
-            iteration = self.iteration
-            for i in range(iteration, n):
+            previous_progress = -1
+            for i in range(self.iteration, cycles):
 
                 self.refinement_cycle()
 
-                p = int(round(100*(i+1)/n))
-
-                if (p != self.progress):
-
-                    if (p <= 0): p = 1
-                    elif (p > 100): p = 100
+                p = 100 if i+1 == cycles else max(1, min(99, round(100*(i+1)/cycles)))
+                if p != previous_progress:
 
                     x = self.chi_sq[-1]
 
                     callback.emit([p, b, x])
+                    previous_progress = p
 
                 self.iteration = i+1
 
@@ -2550,10 +2496,12 @@ class Presenter:
         if (self.view.get_progress() == 100):
             batch = self.view.get_run()-1
             self.view.set_run(batch)
-            cycles = self.cycles + self.view.get_cycles()
+            # Saved scale records include one entry per attempted move.
+            # This also works immediately after loading a completed fit.
+            self.iteration = len(self.scale) // (self.n_uvw*self.n_atm)
+            cycles = self.iteration + self.view.get_cycles()
             self.view.set_cycles(cycles)
-            self.iteration = self.cycles
-            progress = int(round(100*self.iteration/cycles))
+            progress = min(99, int(round(100*self.iteration/cycles)))
             self.view.set_progress(progress)
             self.run_refinement()
 
@@ -2750,7 +2698,8 @@ class Presenter:
                 boxes, i_dft, inverses, i_mask, i_unmask,
                 acc_moves, acc_temps, rej_moves, rej_temps,
                 chi_sq, energy, temperature, scale, level, constant,
-                fixed_mag, heisenberg, nh, nk, nl, nu, nv, nw, n_atm, n, N)
+                fixed_mag, heisenberg, nh, nk, nl, nu, nv, nw, n_atm, n, N,
+                None if heisenberg else self.moment.T)
 
         elif self.occupational:
 
@@ -2934,8 +2883,9 @@ class Presenter:
             else:
                 self.ref_arr_m = self.error_sq_m
 
-            self.view.set_min_ref(self.ref_arr_m.min())
-            self.view.set_max_ref(self.ref_arr_m.max())
+            lower, upper = self.model.plot_range(self.ref_arr_m, self.view.get_norm_ref())
+            self.view.set_min_ref(lower)
+            self.view.set_max_ref(upper)
 
             self.draw_plot_ref()
 
@@ -3197,6 +3147,8 @@ class Presenter:
         A = self.A
 
         corr1d_arrs, coll1d_arrs = [], []
+        magnetic = disorder == 'Moment'
+        average = self.view.average_1d_checked()
 
         for run in range(runs):
 
@@ -3207,7 +3159,7 @@ class Presenter:
                 args = [Sx, Sy, Sz, rx, ry, rz,
                         atms, nu, nv, nw, A, fract, tol]
 
-                data = self.model.vector_correlations_1d(*args)
+                data = self.model.vector_correlations_1d(*args, average=average)
 
                 corr1d, coll1d, d, atm_pair1d = data
 
@@ -3240,15 +3192,15 @@ class Presenter:
                 corr1d_arrs.append(corr1d)
                 coll1d_arrs.append(coll1d)
 
-        stats_corr1d = self.model.correlation_statistics(corr1d_arrs)
+        stats_corr1d = self.model.correlation_statistics(corr1d_arrs, magnetic)
         corr1d, sigma_sq_corr1d = stats_corr1d
 
         if (disorder != 'Occupancy'):
 
-            stats_coll1d = self.model.correlation_statistics(coll1d_arrs)
+            stats_coll1d = self.model.correlation_statistics(coll1d_arrs, magnetic)
             coll1d, sigma_sq_coll1d = stats_coll1d
 
-        if self.view.average_1d_checked():
+        if average and not magnetic:
 
             if (disorder != 'Occupancy'):
 
@@ -3298,6 +3250,9 @@ class Presenter:
                 data = self.coll1d
                 error = self.sigma_sq_coll1d
 
+            if disorder == 'Moment':
+                error = np.sqrt(error)
+
             canvas = self.view.get_plot_1d_canvas()
 
             atoms, pairs = [], []
@@ -3311,7 +3266,10 @@ class Presenter:
             correlations_1d.clear_canvas()
 
             if average:
-                correlations_1d.plot_data(d, data, marker='o')
+                averaged_error = None
+                if disorder == 'Moment' and np.isfinite(error).any():
+                    averaged_error = error
+                correlations_1d.plot_data(d, data, yerr=averaged_error, marker='o')
             else:
                 for atom, pair in zip(atoms, pairs):
                     if (atom == r'self-correlation'):
@@ -3332,8 +3290,11 @@ class Presenter:
                         label = r'$^{{{}}}${}$^{{{}}}$'.format(*left)+'-'+\
                                 r'$^{{{}}}${}$^{{{}}}$'.format(*right)
 
+                    pair_error = error[mask]
+                    if not np.isfinite(pair_error).any():
+                        pair_error = None
                     correlations_1d.plot_data(d[mask], data[mask],
-                                              yerr=error[mask],
+                                              yerr=pair_error,
                                               marker='o', label=label)
                 correlations_1d.show_legend()
 
@@ -3345,7 +3306,7 @@ class Presenter:
                 correlations_1d.draw_horizontal()
                 correlations_1d.set_limits(-1,1)
                 if (disorder == 'Moment'):
-                    ylabel = r'$\langle\mathbf{S}(0)\cdot\mathbf{S}(r)\rangle$'
+                    ylabel = r'$\langle\hat{\mathbf{S}}(0)\cdot\hat{\mathbf{S}}(r)\rangle$'
                 elif (disorder == 'Occupancy'):
                     ylabel = r'$\langle\sigma(0)\cdot\sigma(r)\rangle$'
                 else:
@@ -3354,8 +3315,8 @@ class Presenter:
             else:
                 correlations_1d.set_limits(0,1)
                 if (disorder == 'Moment'):
-                    ylabel = r'$\langle|\mathbf{S}(0)\cdot'\
-                                      r'\mathbf{S}(r)|^2\rangle$'
+                    ylabel = r'$\langle|\hat{\mathbf{S}}(0)\cdot'\
+                                      r'\hat{\mathbf{S}}(r)|^2\rangle$'
                 else:
                     ylabel = r'$\langle|\hat{\mathbf{u}}(0)\cdot'\
                                       r'\hat{\mathbf{u}}(r)|^2\rangle$'
@@ -3434,6 +3395,12 @@ class Presenter:
         A = self.A
 
         corr3d_arrs, coll3d_arrs = [], []
+        magnetic = disorder == 'Moment'
+        average = self.view.average_3d_checked()
+        symm = self.view.get_symmetrize()
+        if symm == 'cif':
+            folder, filename = os.path.split(self.fname_cif)
+            symm = self.model.find_laue(folder, filename)
 
         for run in range(runs):
 
@@ -3444,7 +3411,8 @@ class Presenter:
                 args = [Sx, Sy, Sz, rx, ry, rz,
                         atms, nu, nv, nw, A, fract, tol]
 
-                data = self.model.vector_correlations_3d(*args)
+                data = self.model.vector_correlations_3d(
+                    *args, average=average, laue=None if symm == 'None' else symm)
 
                 corr3d, coll3d, dx, dy, dz, atm_pair3d = data
 
@@ -3477,26 +3445,15 @@ class Presenter:
                 corr3d_arrs.append(corr3d)
                 coll3d_arrs.append(coll3d)
 
-        stats_corr3d = self.model.correlation_statistics(corr3d_arrs)
+        stats_corr3d = self.model.correlation_statistics(corr3d_arrs, magnetic)
         corr3d, sigma_sq_corr3d = stats_corr3d
 
         if (disorder != 'Occupancy'):
 
-            stats_coll3d = self.model.correlation_statistics(coll3d_arrs)
+            stats_coll3d = self.model.correlation_statistics(coll3d_arrs, magnetic)
             coll3d, sigma_sq_coll3d = stats_coll3d
 
-        symm = self.view.get_symmetrize()
-
-        if (symm == 'cif'):
-
-            fname_cif = self.fname_cif
-
-            folder = os.path.dirname(fname_cif)
-            filename = os.path.basename(fname_cif)
-
-            symm = self.model.find_laue(folder, filename)
-
-        if (symm != 'None'):
+        if symm != 'None' and not magnetic:
 
             if (disorder != 'Occupancy'):
 
@@ -3517,7 +3474,7 @@ class Presenter:
 
                 corr3d, sigma_sq_corr3d, dx, dy, dz, atm_pair3d = symm3d
 
-        if self.view.average_3d_checked():
+        if average and not magnetic:
 
             if (disorder != 'Occupancy'):
 
@@ -3653,8 +3610,8 @@ class Presenter:
             if (correlation == 'Correlation'):
                 colormap, vmin = 'diverging', -1
                 if (disorder == 'Moment'):
-                    label = r'$\langle\mathbf{S}(\mathbf{0})'\
-                               r'\cdot\mathbf{S}(\mathbf{r})\rangle$'
+                    label = r'$\langle\hat{\mathbf{S}}(\mathbf{0})'\
+                               r'\cdot\hat{\mathbf{S}}(\mathbf{r})\rangle$'
                 elif (disorder == 'Occupancy'):
                     label = r'$\langle\sigma(\mathbf{0})'\
                                r'\cdot\sigma(\mathbf{r})\rangle$'
@@ -3664,8 +3621,8 @@ class Presenter:
             else:
                 colormap, vmin = 'binary', 0
                 if (disorder == 'Moment'):
-                    label = r'$\langle|\mathbf{S}(\mathbf{0})'\
-                                r'\cdot\mathbf{S}(\mathbf{r})|^2\rangle$'
+                    label = r'$\langle|\hat{\mathbf{S}}(\mathbf{0})'\
+                                r'\cdot\hat{\mathbf{S}}(\mathbf{r})|^2\rangle$'
                 else:
                     label = r'$\langle|\hat{\mathbf{u}}(\mathbf{0})'\
                                 r'\cdot\hat{\mathbf{u}}(\mathbf{r})|^2\rangle$'
@@ -3810,12 +3767,16 @@ class Presenter:
 
                 if self.view.get_disorder_mag_recalc_1d():
 
-                    I_calc = self.model.magnetic_intensity_1d(
+                    total, bragg = self.model.magnetic_intensity_1d(
                                  fname, run, occupancy,
                                  U11, U22, U33, U23, U13, U12, rx, ry, rz, ion,
-                                 Q_range, nQ, A, D, nu, nv, nw, g, mask)
+                                 Q_range, nQ, A, D, nu, nv, nw, g, mask,
+                                 components=True)
 
-                    self.ds_diffuse_intensity[:] += I_calc
+                    self.ds_total_intensity += total
+                    self.ds_bragg_intensity += bragg
+                    self.ds_diffuse_intensity += total - bragg
+                    continue
 
                 elif self.view.get_disorder_occ_recalc_1d():
 
@@ -3845,9 +3806,7 @@ class Presenter:
                 self.view.get_disorder_dis_recalc_1d()):
                 self.ds_diffuse_intensity = self.ds_total_intensity\
                                           - self.ds_bragg_intensity
-            elif self.view.get_disorder_mag_recalc_1d():
-                self.ds_total_intensity = self.ds_bragg_intensity.copy()
-            else:
+            elif not self.view.get_disorder_mag_recalc_1d():
                 self.ds_total_intensity = self.ds_bragg_intensity.copy()
 
             self.ds_total_intensity /= runs
@@ -4153,9 +4112,9 @@ class Presenter:
 
                     self.intensity[:,:,:] += I_calc[inverses].reshape(nh,nk,nl)
 
-                self.intensity /= runs*len(operators)
+            self.intensity /= runs*len(operators)
 
-                self.recalculation_3d_blur()
+            self.recalculation_3d_blur()
 
             return laue
 
@@ -4257,13 +4216,15 @@ class Presenter:
             vmin = self.view.get_min_calc_3d()
             vmax = self.view.get_max_calc_3d()
 
-            if (norm == 'Logarithmic'):
-                data_range = data.max()-data.min()
-                if (vmin <= 0):
-                    data -= vmin
-                    vmin -= vmin
-                    data += 0.001*data_range
-                    vmin += 0.001*data_range
+            if norm == 'Logarithmic' and vmin <= 0:
+                # LogNorm masks nonpositive intensities. Keep the physical
+                # data (also used by the VTK export) in its original units.
+                positive = data[(data > 0) & (data <= vmax)]
+                if positive.size:
+                    vmin = positive.min()
+                else:
+                    vmax = vmax if vmax > 0 else 1.0
+                    vmin = 0.1*vmax
 
             self.view.validate_min_calc_3d()
             self.view.validate_max_calc_3d()

@@ -68,13 +68,10 @@ class test_functions(unittest.TestCase):
 
         Du, Dv, Dw = crystal.transform(Dx, Dy, Dz, np.linalg.inv(A))
 
-        Du[Du < -mu] += nu
-        Dv[Dv < -mv] += nv
-        Dw[Dw < -mw] += nw
-
-        Du[Du > mu] -= nu
-        Dv[Dv > mv] -= nv
-        Dw[Dw > mw] -= nw
+        # Each fractional component must lie within half its physical period.
+        for component, period in zip((Du, Dv, Dw), (nu, nv, nw)):
+            component[component < -period/2] += period
+            component[component > period/2] -= period
 
         Dx, Dy, Dz = crystal.transform(Du, Dv, Dw, A)
 
@@ -89,7 +86,7 @@ class test_functions(unittest.TestCase):
 
         np.testing.assert_array_equal(pairs_ij, unique_pairs)
 
-        dx_c, dy_c, dz_c = crystal.transform(mu, mv, mw, A)
+        dx_c, dy_c, dz_c = crystal.transform(nu/2, nv/2, nw/2, A)
 
         dc = np.sqrt(dx_c**2+dy_c**2+dz_c**2)
 
@@ -159,13 +156,10 @@ class test_functions(unittest.TestCase):
 
         Du, Dv, Dw = crystal.transform(Dx, Dy, Dz, np.linalg.inv(A))
 
-        Du[Du < -mu] += nu
-        Dv[Dv < -mv] += nv
-        Dw[Dw < -mw] += nw
-
-        Du[Du > mu] -= nu
-        Dv[Dv > mv] -= nv
-        Dw[Dw > mw] -= nw
+        # Each fractional component must lie within half its physical period.
+        for component, period in zip((Du, Dv, Dw), (nu, nv, nw)):
+            component[component < -period/2] += period
+            component[component > period/2] -= period
 
         Dx, Dy, Dz = crystal.transform(Du, Dv, Dw, A)
 

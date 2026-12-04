@@ -65,8 +65,6 @@ def unitcell(folder, filename, tol=1e-2):
 
     if '_atom_site_moment_label' in cif_dict:
         magnetic_sites = cif_dict['_atom_site_moment_label']
-        magnetic_atoms = [asite in magnetic_sites \
-                          for asite in atomic_sites]
 
     if parity:
         parities = [int(symop.split(',')[-1]) for symop in symops]
@@ -214,16 +212,10 @@ def unitcell(folder, filename, tol=1e-2):
         mxs = [re.sub(r'\([^()]*\)', '', mx) for mx in mxs]
         mys = [re.sub(r'\([^()]*\)', '', my) for my in mys]
         mzs = [re.sub(r'\([^()]*\)', '', mz) for mz in mzs]
-        if len(magnetic_sites) != len(atomic_sites):
-            j = 0
-            for i, mag in enumerate(magnetic_atoms):
-                if mag:
-                    Mxs[i], Mys[i], Mzs[i] = mxs[j], mys[j], mzs[j]
-                    mag_symops[i] = symmform[j]
-                    j += 1
-        else:
-            Mxs, Mys, Mzs = mxs, mys, mzs
-            mag_symops = symmform
+        moment_rows = dict(zip(magnetic_sites, zip(mxs, mys, mzs, symmform)))
+        for i, label in enumerate(cif_dict['_atom_site_label']):
+            if label in moment_rows:
+                Mxs[i], Mys[i], Mzs[i], mag_symops[i] = moment_rows[label]
 
     c, d, m, s = [], [], [], []
 
