@@ -49,7 +49,8 @@ from rmc_discord.pairs.design import (
     structural_channels,
     structural_design,
 )
-from rmc_discord.pairs.normal import NormalEquations, accumulate, held_out_chi2, parameter_transform, refine_normal
+from rmc_discord.pairs.normal import (NormalEquations, accumulate, accumulate_poisson, column_coefficients,
+                                     held_out_chi2, parameter_transform, refine_normal)
 from rmc_discord.pairs.output import to_correlations
 from rmc_discord.pairs.refine import background_basis, radial_background_basis
 from rmc_discord.pairs.rules import find_clusters
@@ -168,6 +169,14 @@ class ModelSpec:
         ``{ion: moment}`` (Bohr magnetons) and ``{ion: g}``.
     difference : bool
         Difference data: the magnetic self term cancels and is left out.
+    free_self : bool
+        With ``difference``, keep the magnetic self orbits as free
+        coefficients instead: the self term of two temperatures need not
+        cancel when the single-ion anisotropy (crystal-field populations)
+        changes between them. With the tensor model this is the
+        anisotropic form factor :math:`\\operatorname{tr}V -
+        \\hat{\\mathbf{Q}}^{\\mathsf{T}}V\\hat{\\mathbf{Q}}` of the self
+        tensor, which a radial background cannot absorb.
     thermal : bool
         Debye-Waller factors from the CIF ADPs.
     radiation : {"neutron", "xray"}
@@ -194,11 +203,37 @@ class ModelSpec:
         together. It is exact for Gaussian motion, sets the absolute scale
         of displacement-only models, and leaves the displacement
         coefficients to pairs of different atoms.
+    neighbours : list of str or None
+        Fully occupied sites whose displacements respond to the occupancy
+        of the active sites: the size-effect vectors
+        :math:`\\langle \\delta n_i(\\mathbf{0})\\,\\mathbf{u}_j(\\mathbf{R})
+        \rangle` of every active-neighbour pair, one symmetry-allowed
+        vector basis per orbit (channel ``"neighbour size effect"``). No
+        mode of the neighbours is assumed: the breathing, translation or
+        rotation of a unit such as \\ce{PS3} are special cases.
+    neighbour_r_max : float or None
+        Pair range (A) of that channel (default ``r_max``).
+    size_r_max : float or None
+        Pair range (A) of the size-effect and displacement channels of the
+        active sites (default ``r_max``): occupancy correlations can reach
+        further than the displacements they drive.
+    size_cylinder : tuple or None
+        ``(axis, radius, half_length)``: keep the size-effect and
+        displacement channels to pairs inside this cylinder (e.g. one
+        chain), while occupancy keeps the full range.
     factor_units : bool
         Sum the pairs between co-occupied units through unit structure
         factors (:mod:`rmc_discord.pairs.units`) in the refinement pass,
         one term per pair of unit centres instead of one per atom pair;
         checked against the atom-pair sums before use.
+    stacking : dict or None
+        Rigid-layer stacking channel
+        (:func:`~rmc_discord.pairs.stacking.rigid_layer_block`): keys
+        ``n_layers`` (per cell along c), ``z0`` (fractional height of a
+        layer), ``delta_max`` (largest layer separation), ``xi``
+        (in-plane coherence length of the rods, A) and optionally
+        ``offsets`` (generators of the lateral offsets, default thirds of
+        a and b) and ``sub`` (in-plane sub-samples per bin axis, 4).
 
     """
 
@@ -217,12 +252,18 @@ class ModelSpec:
     moments: dict = field(default_factory=dict)
     g: dict = field(default_factory=dict)
     difference: bool = False
+    free_self: bool = False
     thermal: bool = True
     radiation: str = "neutron"
     extra: tuple = ()
     collapse: bool = True
     self_term: bool = True
+    neighbours: list = None
+    neighbour_r_max: float = None
+    size_r_max: float = None
+    size_cylinder: tuple = None
     factor_units: bool = True
+    stacking: dict = None
 
 
 @dataclass
@@ -284,6 +325,9 @@ class FitResult:
     background: object
     ties: int = 0
     notes: tuple = ()  # warnings about the refinement (e.g. an undetermined scale)
+    likelihood: str = "gaussian"
+    stats: dict = None  # Poisson fits: deviance, Pearson chi^2, passes, floored rows
+    scan: list = None  # participation scan: one dict per combination of units, best first
 
     def coefficients(self, name):
         """``(c, esd)`` of one channel."""
@@ -354,7 +398,8 @@ class PairModel:
 
     """
 
-    def __init__(self, structure, spec):
+    def __init__(self, structure, spec, blocks=()):
+        """``blocks``: extra :class:`Block` channels built outside the spec (e.g. rigid-layer stacking)."""
         self.structure = structure
         self.spec = spec
         if spec.radiation not in ("neutron", "xray"):
@@ -369,8 +414,20 @@ class PairModel:
             self.info["form_factors"] = dict(zip(self.sites.label, self.sites.xray_keys()))
         if labels and (spec.occupancy or spec.size_effect or spec.displacement):
             self._structural(list(labels))
+        if labels and spec.neighbours:
+            self._neighbours(list(labels), list(spec.neighbours))
         if spec.magnetic:
             self._magnetic()
+        if spec.stacking:
+            from rmc_discord.pairs.stacking import layer, rigid_layer_block
+
+            st = dict(spec.stacking)
+            lay = layer(structure, int(st["n_layers"]), float(st.get("z0", 0.0)),
+                        offsets=st.get("offsets", ((1 / 3, 0), (0, 1 / 3))), radiation=spec.radiation)
+            block = rigid_layer_block(structure, lay, int(st["delta_max"]), float(st["xi"]), sub=int(st.get("sub", 4)))
+            self.info.update(layer_atoms=len(lay.sites.label), offsets=len(lay.offsets))
+            self.blocks.append(block)
+        self.blocks += list(blocks)
         if not self.blocks:
             raise ValueError("no channel to refine (no active or magnetic sites)")
         self.operators = coset_operators(structure, spec.extra) if spec.extra else None
@@ -409,8 +466,22 @@ class PairModel:
                 block.weights = mult * active.b[orbits.i[reps]] * active.b[orbits.j[reps]]
                 block.parameterization = block.finish(par)
             self.blocks.append(block)
+        exclude = np.asarray(fixed[0], int)
+        if s.size_r_max is not None:  # displacive channels only out to size_r_max
+            far = np.flatnonzero(np.asarray(orbits.distance) > s.size_r_max + 1e-6)
+            exclude = np.union1d(exclude, far)
+        if s.size_cylinder is not None:  # displacive channels only inside a cylinder (e.g. along one chain)
+            axis, radius, half = s.size_cylinder
+            u = st.A @ np.asarray(axis, float)
+            u = u / np.linalg.norm(u)
+            rep = orbits.representatives()
+            r = (active.x[orbits.j[rep]] - active.x[orbits.i[rep]] + orbits.R[rep]) @ st.A.T
+            along = r @ u
+            across = np.linalg.norm(r - along[:, None] * u, axis=1)
+            out = (across > radius + 1e-6) | (np.abs(along) > half + 1e-6)
+            exclude = np.union1d(exclude, orbits.orbit[rep][out])
         if s.size_effect:
-            vectors = vector_orbits(orbits, st, active, exclude=fixed[0], axis=s.axis, plane=s.plane)
+            vectors = vector_orbits(orbits, st, active, exclude=exclude, axis=s.axis, plane=s.plane)
             rows_v = rigid_unit_vector_rows(orbits, vectors, clusters)
             par = parameterize(len(vectors), None, rows_v)
             design = lambda h, w, p, o: size_effect_design_matrix(h, orbits, vectors, active, st, widths=w,
@@ -422,7 +493,7 @@ class PairModel:
                     h, orbits, vectors, active, st, widths=w, projection=p, operators=o, thermal=th, units=units)
             self.blocks.append(self._collapsed(block))
         if s.displacement:
-            tensors = tensor_orbits(orbits, st, active, exclude=fixed[0], axis=s.axis, plane=s.plane)
+            tensors = tensor_orbits(orbits, st, active, exclude=exclude, axis=s.axis, plane=s.plane)
             rows_t = rigid_unit_tensor_rows(orbits, tensors, clusters)
             par = parameterize(len(tensors), None, rows_t)
             design = lambda h, w, p, o: displacement_design_matrix(h, orbits, tensors, active, st, widths=w,
@@ -442,6 +513,37 @@ class PairModel:
                                                                         units=u), units)
         if s.displacement and th and s.self_term:
             self.blocks.append(self._self_term(orbits, active, clusters))
+
+    def _neighbours(self, labels, neighbours):
+        """
+        Size-effect vectors of fully occupied neighbours on the active occupancies.
+
+        The pairs between an active site ``i`` and a neighbour ``j`` (both
+        directions, so the set is closed under the operators and reversal)
+        carry :math:`\\boldsymbol{\\sigma}_p = \\langle\\delta n_i\\,
+        \\mathbf{v}_j\\rangle - \\langle\\mathbf{v}_i\\,\\delta n_j\\rangle =
+        \\langle\\delta n_i\\,\\mathbf{u}_j\\rangle`, since
+        :math:`\\delta n_j = 0` and :math:`\\mathbf{v}_j = \\mathbf{u}_j`;
+        the columns are those of :func:`size_effect_design_matrix`.
+        """
+        s, st = self.spec, self.structure
+        if set(labels) & set(neighbours):
+            raise ValueError("neighbour sites must not be active")
+        sites = self.sites.select(labels + neighbours)
+        full = pair_orbits(st, sites, s.neighbour_r_max or s.r_max, cylinder=s.cylinder)
+        active = np.isin(sites.label, labels)
+        cross = active[full.i] != active[full.j]
+        kept, orbit = np.unique(full.orbit[cross], return_inverse=True)
+        orbits = PairOrbits(full.i[cross], full.j[cross], full.R[cross], full.d[cross], orbit.ravel(),
+                            full.distance[kept])
+        vectors = vector_orbits(orbits, st, sites, axis=s.axis, plane=s.plane)
+        par = parameterize(len(vectors), None, None)
+        th = s.thermal
+        design = lambda h, w, p, o: size_effect_design_matrix(h, orbits, vectors, sites, st, widths=w, projection=p,
+                                                              operators=o, thermal=th)
+        block = Block("neighbour size effect", len(vectors), par, design, orbits, sites, "vector", vectors)
+        self.info.update(neighbours=neighbours, neighbour_orbits=orbits.n_orbits, neighbour_vectors=len(vectors))
+        self.blocks.append(block)
 
     def _collapsed(self, block):
         """A vector or tensor block with coefficients on shared pair vectors collapsed (see ``collapse``)."""
@@ -499,12 +601,13 @@ class PairModel:
         s, st = self.spec, self.structure
         msites = self.sites.select(list(s.magnetic_sites))
         amplitude = magnetic_amplitude(msites, s.ions, s.moments, s.g)
-        orbits = pair_orbits(st, msites, s.r_max)
+        orbits = pair_orbits(st, msites, s.r_max, cylinder=s.cylinder)
         self_orbits = np.flatnonzero(orbits.distance < 1e-8)
         th = s.thermal
         self.info.update(magnetic_orbits=orbits.n_orbits)
         if s.magnetic == "isotropic":
-            cols = np.flatnonzero(orbits.distance > 1e-8) if s.difference else np.arange(orbits.n_orbits)
+            drop = s.difference and not s.free_self
+            cols = np.flatnonzero(orbits.distance > 1e-8) if drop else np.arange(orbits.n_orbits)
             # orbits with the same pair vectors are nearly collinear (mixed-site amplitudes and ADPs
             # differ only slightly): tie them to one correlation
             ties = tie_rows(homometric_groups(orbits, msites, b=np.ones(len(msites)), adp=False), self_orbits)
@@ -532,7 +635,8 @@ class PairModel:
                 block.parameterization = block.finish(par)
             self.blocks.append(block)
         elif s.magnetic == "tensor":
-            tensors = tensor_orbits(orbits, st, msites, exclude=self_orbits if s.difference else ())
+            drop = s.difference and not s.free_self
+            tensors = tensor_orbits(orbits, st, msites, exclude=self_orbits if drop else ())
             if s.difference:
                 par = parameterize(len(tensors))
             else:
@@ -780,7 +884,8 @@ class PairModel:
         return grams
 
     def fit(self, obs, background="radial", spacing=0.5, degree=1, ridge=0.0, tile=20000, progress=None,
-            collinear=1e-6, pilot=50000, seed=0, stage=None, cancelled=None, scale=None):
+            collinear=1e-6, pilot=50000, seed=0, stage=None, cancelled=None, scale=None, likelihood="gaussian",
+            offset=None, iterations=30, tol=1e-8, floor=0.1, smooth=None, rcond=None, units=None):
         """
         Refine all channels against observations.
 
@@ -829,6 +934,64 @@ class PairModel:
             default; a scale that is negative or below three esds is
             reported in :attr:`FitResult.notes`, as it leaves the sign and
             size of the coefficients undetermined.
+        likelihood : {"gaussian", "poisson"}
+            ``"gaussian"``: weighted least squares with the observed
+            uncertainties. ``"poisson"``: maximum likelihood for the counts
+            :math:`N \\sim \\mathrm{Poisson}(E\\,\\mu)` of observations with
+            ``counts`` and ``exposure`` (:func:`~rmc_discord.pairs.sampling.from_volume`),
+            by iteratively reweighted least squares
+            (:func:`~rmc_discord.pairs.normal.accumulate_poisson`): one
+            pass over the rows per iteration, started from the Gaussian
+            fit. Weighting by the observed counts biases a Gaussian fit low
+            by about one count per bin; the Poisson fit is unbiased at any
+            count level and keeps zero-count bins at their proper weight.
+            ``chi2_train`` and ``chi2_test`` are then Pearson
+            :math:`\\chi^2/N` with the model variance (expectation 1), and
+            :attr:`FitResult.stats` holds the deviances. A measured
+            background of the observations (``background_counts``) is
+            profiled out bin by bin, whether measured longer than the
+            sample or about as long
+            (:func:`~rmc_discord.pairs.normal.accumulate_poisson`).
+        offset : callable or ndarray, optional
+            Fixed background added to the model, ``offset(h) -> b`` (e.g.
+            :func:`~rmc_discord.pairs.sampling.percentile_background`) or
+            its values at ``obs.h``; on the scale of ``obs.y``. It is part
+            of every prediction of the result (an extra background column
+            with coefficient 1). With Gaussian weights this equals
+            subtracting it from the data; with Poisson counts it does not.
+        iterations, tol : int, float
+            Poisson fits: at most this many reweighting passes, stopped
+            when the training deviance changes by less than ``tol``
+            relative (a pass that raises it is halved back).
+        floor : float
+            Poisson fits: expected counts per observation below this are
+            raised to it (:func:`~rmc_discord.pairs.normal.accumulate_poisson`).
+        rcond : float, optional
+            Cut the singular values of the unit-norm weighted columns below
+            ``rcond`` times the largest (``refine_normal(normalized=True)``):
+            combinations the data barely determine stay at the minimum norm.
+            Choose it by held-out chi^2. Default: no normalized cutoff.
+        smooth : dict, optional
+            Smoothness penalty under masked regions (e.g. Bragg peaks):
+            pseudo-observations :math:`\\nabla^2_Q (A\\mathbf{c}) = 0` of the
+            pair model (not the background) at positions ``h`` (r.l.u., one
+            per independent masked bin), by central differences of step
+            ``delta`` (inverse Angstrom) along the Cartesian axes, each with
+            uncertainty ``sigma`` (intensity per inverse Angstrom squared).
+            Keys ``h``, ``sigma``, ``delta`` and optionally ``axes``, weights
+            of the second derivatives along the Cartesian x, y, z (default
+            1, 1, 1; e.g. 0, 0, 1 smooths along z only). Always training rows,
+            so ``chi2_train`` includes them; the held-out score does not.
+            Gaussian likelihood only.
+        units : dict, optional
+            Participation scan: ``{name: [site labels]}`` candidate units.
+            Every combination of units is refined from the same normal
+            equations (no further pass over the data); the coefficients of
+            pairs with an end on a unit that is switched off are zero
+            (fixed coefficients of the average structure stay), and the
+            combination with the lowest held-out chi^2 is returned.
+            :attr:`FitResult.scan` lists all of them. Gaussian likelihood
+            only.
 
         Returns
         -------
@@ -836,7 +999,24 @@ class PairModel:
 
         """
 
+        if likelihood not in ("gaussian", "poisson"):
+            raise ValueError(f"unknown likelihood {likelihood!r}")
+        if smooth is not None and likelihood != "gaussian":
+            raise ValueError("the smoothness penalty is implemented for Gaussian fits only")
+        if likelihood == "poisson" and not obs.poisson:
+            raise ValueError("a Poisson fit needs observations with counts and exposure (from_volume(counts=...))")
+        if units and likelihood != "gaussian":
+            raise ValueError("the participation scan is implemented for Gaussian fits only")
         B = self.background(obs, background, spacing, degree)
+        solver = dict(rcond=rcond, normalized=True) if rcond else {}
+        if offset is not None:
+            offset_fn = offset if callable(offset) else None
+            boff = np.asarray(offset(obs.h) if callable(offset) else offset, float)
+            if boff.shape != (len(obs),):
+                raise ValueError(f"offset has shape {boff.shape}, expected ({len(obs)},)")
+            y_fit = obs.y - boff
+        else:
+            boff, y_fit = None, obs.y
         twins = obs.info.get("twins")
         if twins is not None:  # the domains of the sampled data (fractions included)
             self.operators = domain_operators(twins)
@@ -862,10 +1042,13 @@ class PairModel:
         rows = np.flatnonzero(~held)
         if pilot is None or len(rows) <= pilot:
             # one pass: equations of all orbit coefficients
-            train, test = accumulate(design, obs.h, obs.y, obs.sigma, B, split=obs.held, tile=tile)
+            train, test = accumulate(design, obs.h, y_fit, obs.sigma, B, split=obs.held, tile=tile)
             parts, n_ties = self.identifiability_ties(train, collinear, check)
             par = stack_parameterizations(*parts)
-            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True, scale=scale)
+            if smooth is not None:
+                self._add_smoothness(train, design, smooth, tile)
+            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True, **solver, scale=scale)
+            columns, in_parameters = design, False
         else:
             if collinear > 0 and pilot > 0:
                 say(f"Column correlations on {pilot} pilot rows.")
@@ -899,20 +1082,177 @@ class PairModel:
                     progress(design.done / len(obs))
                 return projected(h)
 
-            train, test = accumulate(columns, obs.h, obs.y, obs.sigma, B, split=obs.held, tile=tile)
-            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True, projected=True,
+            train, test = accumulate(columns, obs.h, y_fit, obs.sigma, B, split=obs.held, tile=tile)
+            if smooth is not None:
+                say("Adding the smoothness rows.")
+                self._add_smoothness(train, projected, smooth, tile)
+            refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True, **solver, projected=True,
                                        scale=scale)
+            in_parameters = True
+
+        scan = None
+        if units:
+            say("Participation scan.")
+            refinement, par, scan = self._participation(units, train, test, par, in_parameters, ridge, solver, scale,
+                                                        check)
+        stats = None
+        if likelihood == "poisson":
+            # Fisher scoring: reweight by E / mu of the current model, one pass per iteration
+            def coefficients(r):
+                return r.params if in_parameters else column_coefficients(r)
+
+            q, q_last, dev_last, halvings, passes, converged = coefficients(refinement), None, np.inf, 0, 0, False
+            for it in range(iterations):
+                say(f"Poisson reweighting, pass {it + 1}.")
+                design.done = 0
+                train, test, stats = accumulate_poisson(columns, obs.h, obs.counts, obs.exposure, q, B, boff,
+                                                        split=obs.held, tile=tile, floor=floor,
+                                                        background_counts=obs.background_counts,
+                                                        background_exposure=obs.background_exposure,
+                                                        background_scale=obs.background_scale)
+                passes += 1
+                dev = stats["deviance"]
+                if dev > dev_last * (1 + 1e-12) and q_last is not None and halvings < 10:
+                    q, halvings = 0.5 * (q + q_last), halvings + 1  # overshoot: step halfway back
+                    continue
+                refinement = refine_normal(train, parameterization=par, ridge=ridge, relative=True, **solver,
+                                           projected=in_parameters, scale=scale)
+                if abs(dev_last - dev) <= tol * max(dev, 1e-300):
+                    converged = True
+                    break
+                q_last, dev_last, q = q, dev, coefficients(refinement)
+            stats.update(passes=passes, halvings=halvings, converged=converged)
         offsets = list(np.cumsum([0] + [b.n for b in self.blocks])[:-1])
         n_test = test.n_obs if test is not None else 0
         notes = scale_notes(refinement, par, scale)
+        if stats is not None and not stats["converged"]:
+            notes = tuple(notes) + (f"Poisson fit not converged after {stats['passes']} passes",)
+        if stats is not None and stats["floored"]:
+            notes = tuple(notes) + (f"{stats['floored']} observations with expected counts below {floor} "
+                                    "(model at or below zero)",)
         if notes:
             import warnings
 
             for note in notes:
                 warnings.warn(note)
-        return FitResult(refinement, refinement.chi2 / max(1, train.n_obs),
-                         held_out_chi2(refinement, test) if n_test else np.nan,
-                         train.n_obs, n_test, self.blocks, offsets, B, n_ties, notes)
+        if stats is not None:
+            chi2_train = stats["pearson"] / max(1, train.n_obs)
+            chi2_test = stats["pearson_test"] / max(1, n_test) if n_test else np.nan
+        else:
+            chi2_train = refinement.chi2 / max(1, train.n_obs)
+            chi2_test = held_out_chi2(refinement, test) if n_test else np.nan
+        if boff is not None:
+            # the fixed background becomes a background column with coefficient 1 in every prediction
+            if offset_fn is None:
+                lookup = {tuple(np.round(k, 9)): v for k, v in zip(obs.h, boff)}
+
+                def offset_fn(h):
+                    return np.array([lookup[tuple(np.round(k, 9))] for k in np.asarray(h, float)])
+
+            basis = B
+
+            def B(h, basis=basis, offset_fn=offset_fn):
+                b = np.asarray(offset_fn(h), float)[:, None]
+                return b if basis is None else np.hstack([basis(h), b])
+
+            refinement.background = np.append(refinement.background, 1.0)
+            refinement.background_esd = np.append(refinement.background_esd, 0.0)
+        return FitResult(refinement, chi2_train, chi2_test, train.n_obs, n_test, self.blocks, offsets, B, n_ties,
+                         notes, likelihood, stats, scan)
+
+    def column_labels(self):
+        """Site labels ``(i, j)`` of the pair of every coefficient (all channels, in column order)."""
+
+        li, lj = [], []
+        for b in self.blocks:
+            o, sites = b.orbits, b.sites
+            if b.kind == "stacking":  # layer pairs, not site pairs
+                o = None
+            elif b.kind == "orbit":
+                orbit = np.asarray(b.columns)
+            else:
+                orbit = np.asarray(b.fields.orbit)
+            if o is None:
+                li.append(np.full(b.n, None, object))
+                lj.append(np.full(b.n, None, object))
+                continue
+            rep = o.representatives()[orbit]
+            li.append(np.asarray(sites.label, object)[o.i[rep]])
+            lj.append(np.asarray(sites.label, object)[o.j[rep]])
+        return np.concatenate(li), np.concatenate(lj)
+
+    def _participation(self, units, train, test, par, projected, ridge, solver, scale, check):
+        """Refine every combination of participating ``units`` (see :meth:`fit`); the best by held-out chi^2."""
+
+        import itertools
+
+        from rmc_discord.pairs.constraints import Parameterization, null_space
+
+        label_unit = {label: name for name, labels in units.items() for label in labels}
+        known = {str(l) for b in self.blocks for l in np.asarray(b.sites.label)}
+        missing = sorted(set(label_unit) - known)
+        if missing:
+            raise ValueError(f"unit sites not in the model: {', '.join(missing)}")
+        li, lj = self.column_labels()
+        ui = np.array([label_unit.get(l) for l in li], object)
+        uj = np.array([label_unit.get(l) for l in lj], object)
+        N = par.N.toarray() if hasattr(par.N, "toarray") else np.asarray(par.N, float)
+        free = np.any(np.abs(N) > 1e-12, axis=1)
+        has_scale = bool(np.any(par.c0 != 0))
+        offset, k, nb = int(has_scale), N.shape[1], train.n_background
+        names, scan, best = list(units), [], None
+        for n in range(len(names) + 1):
+            for chosen in itertools.combinations(names, n):
+                check()
+                on = np.array([(a is None or a in chosen) and (b is None or b in chosen) for a, b in zip(ui, uj)], bool)
+                off = np.flatnonzero(~on & free)
+                if np.any(par.c0[off] != 0):
+                    raise ValueError("a unit switched off carries fixed coefficients")
+                Z = null_space(N[off]) if len(off) else np.eye(k)
+                sub = Parameterization(par.c0, N @ Z, par.residual)
+                if projected:  # equations of the parameters: restrict them to the remaining directions
+                    M = np.zeros((offset + k + nb, offset + Z.shape[1] + nb))
+                    M[:offset, :offset] = np.eye(offset)
+                    M[offset:offset + k, offset:offset + Z.shape[1]] = Z
+                    M[offset + k:, offset + Z.shape[1]:] = np.eye(nb)
+
+                    def restrict(neq):
+                        return NormalEquations(offset + Z.shape[1], nb, M.T @ neq.G @ M, M.T @ neq.g, neq.yy, neq.n_obs)
+                else:
+                    restrict = lambda neq: neq  # noqa: E731
+                tr = restrict(train)
+                r = refine_normal(tr, parameterization=sub, ridge=ridge, relative=True, **solver, projected=projected,
+                                  scale=scale)
+                if projected:  # back to the parameters of the full model
+                    r.params = M @ r.params
+                chi2_test = held_out_chi2(r, test) if test is not None and test.n_obs else np.nan
+                scan.append(dict(units=chosen, n_params=r.n_params, rank=r.rank, chi2_train=r.chi2 / max(1, tr.n_obs),
+                                 chi2_test=chi2_test, bic=r.chi2 + r.rank * np.log(max(1, tr.n_obs)),
+                                 c=r.c, scale=r.scale))
+                if best is None or chi2_test < best[0]:
+                    best = (chi2_test, r, sub)
+        scan.sort(key=lambda m: (np.isnan(m["chi2_test"]), m["chi2_test"]))
+        return best[1], best[2], scan
+
+    def _add_smoothness(self, train, columns, smooth, tile):
+        """Add the rows sigma^-1 Laplacian(columns) = 0 at ``smooth['h']`` (pair columns only)."""
+
+        h = np.asarray(smooth["h"], float).reshape(-1, 3)
+        delta, sigma = float(smooth["delta"]), float(smooth["sigma"])
+        # weights of the second derivatives along the Cartesian axes (1, 1, 1: the Laplacian;
+        # 0, 0, 1: along z only, e.g. rods along c*)
+        weights = np.broadcast_to(np.asarray(smooth.get("axes", 1.0), float), (3,))
+        # hkl steps of length delta (1/A) along the Cartesian axes: Q = 2 pi B h
+        steps = np.linalg.inv(2 * np.pi * self.structure.B) * delta  # columns
+        nb = train.n_background
+        for start in range(0, len(h), tile):
+            t = h[start:start + tile]
+            center = columns(t)
+            lap = 0.0
+            for a in np.flatnonzero(weights):
+                lap = lap + weights[a] * (columns(t + steps[:, a]) + columns(t - steps[:, a]) - 2 * center)
+            lap = lap / delta**2
+            train.add(lap, np.zeros(len(t)), np.full(len(t), sigma), np.zeros((len(t), nb)) if nb else None)
 
     def predict(self, result, h, widths=None, projection=None):
         """Model intensity (with background) at ``h``."""
@@ -1019,7 +1359,13 @@ class PairModel:
             c = result.refinement.c[start : start + block.n]
             e = result.refinement.esd[start : start + block.n]
             o = block.orbits
+            if block.kind == "stacking":
+                from rmc_discord.pairs.stacking import stacking_table
+
+                out[block.name] = stacking_table(self.structure, block.fields, o, c, e)
+                continue
             quantity = {"occupancy": "occupancy", "spin": "spin", "size effect": "bond",
+                        "neighbour size effect": "bond",
                         "displacement": "displacement"}[block.name]
             if block.kind == "orbit":
                 if block.groups is not None:

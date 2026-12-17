@@ -43,19 +43,21 @@ class StructurePresenter(BasePresenter):
         try:
             ions, moments, g = self.view.get_magnetic()
             channels, magnetic, r_max, cluster, restrict, difference = self.view.get_model_parameters()
+            options = self.view.get_model_options()
         except ValueError as e:
             return self.update_status(str(e))
         radiation = self.view.get_radiation()
         if radiation == "xray":  # no magnetic scattering
             magnetic, ions, moments, g, difference = None, {}, {}, {}, False
-        if not magnetic and not (labels and any(channels.values())):
-            return self.update_status("Check at least one disordered site and channel, or choose a magnetic model.")
+        if not magnetic and not options.get("stacking") and not (labels and any(channels.values())):
+            return self.update_status("Check at least one disordered site and channel, or choose a magnetic or "
+                                      "stacking model.")
         if not labels:
             channels = dict.fromkeys(channels, False)
         occupancies = self.view.get_occupancies()
         self.update_processing("Building the pair model.", 10)
         self.run_task(self.model.build_model, self.build_complete, cell, occupancies, labels, channels, magnetic,
-                      ions, moments, r_max, cluster, restrict, difference, g, radiation)
+                      ions, moments, r_max, cluster, restrict, difference, g, radiation, options)
 
     def build_complete(self, result):
         crystal, structure, model = result

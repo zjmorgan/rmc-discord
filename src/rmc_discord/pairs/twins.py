@@ -30,6 +30,7 @@ laws normalize :math:`G` (merohedral twins), and for operators that
 exchange domains only when those domains have equal fractions.
 """
 
+import re
 from fractions import Fraction
 
 import numpy as np
@@ -66,6 +67,71 @@ def rotation(op, convention="xyz"):
     if M.shape != (3, 3) or abs(np.linalg.det(M)) < 1e-8:
         raise ValueError(f"{op!r} is not an invertible 3x3 operator")
     return np.linalg.inv(M).T if convention == "hkl" else M
+
+
+AXIS_ANGLE = re.compile(r"^\s*(?:rot(?:ate|ation)?\s*)?([-+]?\d*\.?\d+(?:e[-+]?\d+)?)\s*(?:deg|°)?\s*"
+                        r"(?:@|about|around|,)?\s*\[([^\]]+)\]\s*$", re.IGNORECASE)
+
+
+def is_axis_angle(text):
+    """Whether ``text`` is an axis-angle rotation such as ``"60 [0,0,1]"`` (see :func:`axis_rotation`)."""
+    return isinstance(text, str) and AXIS_ANGLE.match(text) is not None
+
+
+def axis_rotation(angle, axis, structure):
+    r"""
+    Fractional rotation :math:`R` of a proper rotation about a lattice direction.
+
+    The rotation by ``angle`` degrees (right-handed) about the direct
+    lattice direction :math:`[u\,v\,w]` is taken in Cartesian space,
+    :math:`R_c`, and expressed on fractional coordinates,
+    :math:`R = A^{-1} R_c A`. It need not be a lattice symmetry: a
+    pseudo-merohedral twin law (e.g. 60 degrees about c of a C-centred
+    orthorhombic cell with :math:`b \approx \sqrt{3}\,a`) has irrational
+    coefficients that depend on the metric, and the domains' reciprocal
+    lattices then coincide only approximately.
+
+    Parameters
+    ----------
+    angle : float
+        Degrees.
+    axis : array_like, (3,)
+        Direct lattice direction :math:`[u\,v\,w]`.
+    structure : Structure
+        Supplies the cell (``A``: direct basis vectors as columns).
+    """
+
+    A = np.asarray(structure.A, float)
+    n = A @ np.asarray(axis, float)
+    if np.linalg.norm(n) < 1e-12:
+        raise ValueError("the rotation axis must not be zero")
+    n = n / np.linalg.norm(n)
+    t = np.radians(float(angle))
+    K = np.array([[0, -n[2], n[1]], [n[2], 0, -n[0]], [-n[1], n[0], 0]])
+    Rc = np.eye(3) + np.sin(t) * K + (1 - np.cos(t)) * K @ K
+    R = np.linalg.inv(A) @ Rc @ A
+    return np.where(np.abs(R - np.rint(R)) < 1e-10, np.rint(R), R) + 0.0
+
+
+def parse_operator(op, structure=None):
+    """
+    Rotation of a twin-law text: ``"x, y, z"`` form, ``"h, k, l"`` form or axis-angle ``"60 [0,0,1]"``.
+
+    The axis-angle form (degrees about a direct lattice direction, also
+    ``"rot 60 @ [0 0 1]"``) needs the ``structure`` for the cell metric
+    (:func:`axis_rotation`).
+    """
+
+    m = AXIS_ANGLE.match(op) if isinstance(op, str) else None
+    if m:
+        if structure is None:
+            raise ValueError("an axis-angle twin law needs the structure (cell metric)")
+        axis = [float(v) for v in re.split(r"[\s,]+", m.group(2).strip()) if v]
+        if len(axis) != 3:
+            raise ValueError(f"{op!r}: the axis needs three components [u, v, w]")
+        return axis_rotation(float(m.group(1)), axis, structure)
+    notation = "hkl" if isinstance(op, str) and any(c in op.lower() for c in "hkl") else "xyz"
+    return rotation(op.strip() if isinstance(op, str) else op, notation)
 
 
 def hkl_matrix(R):

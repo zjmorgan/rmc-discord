@@ -369,6 +369,48 @@ def bin_Q(volume, B, chunk=16):
     return out
 
 
+def poisson_counts(volume, tol=1e-3):
+    r"""
+    Counts and exposure of a volume reduced by the Poisson maximum-likelihood estimator.
+
+    A bin of total counts :math:`N` and exposure :math:`E = \sum 1/c`
+    (summed inverse corrections) stores :math:`I = N / E` with
+    :math:`\sigma^2 = \max(N, 1) / E^2`, so both are recovered exactly:
+    :math:`N = (I/\sigma)^2` and :math:`E = N / I` when :math:`N \ge 1`,
+    :math:`N = 0` and :math:`E = 1/\sigma` when :math:`I = 0`.
+
+    Parameters
+    ----------
+    volume : Volume
+    tol : float, optional
+        Largest deviation of the recovered :math:`N` from an integer; a
+        volume with other errors (inverse-variance merging, scatter
+        estimates, a subtracted background) is rejected.
+
+    Returns
+    -------
+    counts, exposure : ndarray
+        Of the volume's shape; NaN where it is not measured.
+
+    """
+
+    I, var = np.asarray(volume.signal, float), np.asarray(volume.variance, float)
+    ok = np.isfinite(I) & np.isfinite(var) & (var > 0) & (I >= 0)
+    N = np.full(I.shape, np.nan)
+    E = np.full(I.shape, np.nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        n = np.where(I[ok] > 0, I[ok] ** 2 / var[ok], 0.0)
+        e = np.where(I[ok] > 0, n / I[ok], 1 / np.sqrt(var[ok]))
+    off = np.abs(n - np.rint(n))
+    bad = (off > tol) | ((I[ok] > 0) & (np.rint(n) < 1))
+    if np.any(bad):
+        raise ValueError(f"{bad.sum()} of {ok.sum()} bins do not have Poisson errors sigma^2 = max(N, 1)/E^2 "
+                         f"(largest deviation of N from an integer {off.max():.3g}): give counts and exposure "
+                         "explicitly")
+    N[ok], E[ok] = np.rint(n), e
+    return N, E
+
+
 def radial_percentile(signal, Q, percentile=15.0, width=0.02, min_bins=200):
     r"""
     A :math:`|\mathbf{Q}|`-dependent background: a low percentile of the

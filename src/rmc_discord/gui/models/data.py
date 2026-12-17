@@ -4,7 +4,7 @@ import numpy as np
 
 from rmc_discord.data import volume
 from rmc_discord.pairs.sampling import from_volume
-from rmc_discord.pairs.twins import closure, format_operator, hkl_matrix, rotation, symmetry_operators
+from rmc_discord.pairs.twins import closure, format_operator, hkl_matrix, parse_operator, symmetry_operators
 from rmc_discord.gui.models.base_model import BaseModel
 
 
@@ -14,6 +14,9 @@ class DataModel(BaseModel):
         self.data = None
         self.norm = None
         self.subtract = None
+        self.subtract_norm = None
+        self.mode = None  # how the background was combined: "own norm", "before", "after"
+        self.scale = 1.0
         self.display = None
         self.files = {}
 
@@ -63,6 +66,7 @@ class DataModel(BaseModel):
         c = "" if scale == 1 else f"{scale:g}·"
         if sub is not None:
             if sub_norm is not None:
+                mode = "own norm"
                 applied = f"data/norm − {c}bkg/bkg_norm"
                 display = normalized - scale * (sub / sub_norm)
             else:
@@ -98,11 +102,24 @@ class DataModel(BaseModel):
         if progress:
             progress("Data loaded!", 100)
         return dict(data=data, norm=norm, subtract=sub, display=display, warning=warning, background=applied,
-                    scale=scale, files=dict(data=data_file, norm=norm_file, subtract=subtract_file,
+                    scale=scale, subtract_norm=sub_norm, mode=mode if sub is not None else None, files=dict(data=data_file, norm=norm_file, subtract=subtract_file,
                                             subtract_norm=subtract_norm_file))
+
+    def background_volume(self):
+        """The background on the scale of the normalized data (as subtracted, before its scale), or None."""
+        sub = getattr(self, "subtract", None)
+        if sub is None:
+            return None
+        if getattr(self, "subtract_norm", None) is not None:
+            return sub / self.subtract_norm
+        if self.mode == "before" and self.norm is not None:
+            return sub / self.norm
+        return sub
 
     def set_loaded(self, loaded):
         self.data, self.norm, self.subtract = loaded["data"], loaded["norm"], loaded["subtract"]
+        self.subtract_norm, self.mode = loaded.get("subtract_norm"), loaded.get("mode")
+        self.scale = loaded.get("scale", 1.0)
         self.display, self.files = loaded["display"], loaded["files"]
 
     def info(self):
@@ -138,13 +155,14 @@ class DataModel(BaseModel):
     # ------------------------------------------------------------------
     # symmetry and twins
 
-    @staticmethod
-    def parse_twins(rows):
+    def parse_twins(self, rows):
         """
         Twin domains ``[(R, fraction)]`` from table rows ``(operator, fraction)``.
 
         The operator is in x, y, z (direct) or h, k, l (reciprocal)
-        notation, told apart by its letters. The fractions sum to 1: those
+        notation, told apart by its letters, or an axis-angle rotation
+        ``"60 [0,0,1]"`` (degrees about a direct lattice direction, taken
+        with the structure's metric: pseudo-merohedral twin laws). The fractions sum to 1: those
         of the other domains are given (each in [0, 1], at most 1 in
         total) and the main (first) domain takes the rest,
         :math:`f_1 = 1 - \\sum_{t>1} f_t` (its entered fraction is
@@ -152,10 +170,10 @@ class DataModel(BaseModel):
         unreadable rows.
         """
         twins = []
+        structure = getattr(self.session, "structure", None)
         for k, (op, fraction) in enumerate(rows, start=1):
-            notation = "hkl" if any(c in op.lower() for c in "hkl") else "xyz"
             try:
-                R = rotation(op.strip(), notation)
+                R = parse_operator(op, structure)
             except (ValueError, ZeroDivisionError, IndexError) as error:
                 raise ValueError(f"Domain {k}: {error}") from None
             if k == 1:
@@ -189,13 +207,13 @@ class DataModel(BaseModel):
         return (f"Fractions sum to 1: f1 = 1 - {rest} = {twins[0][1]:.4g} (main domain), "
                 f"{total} = 1.")
 
-    @staticmethod
-    def twin_forms(rows):
+    def twin_forms(self, rows):
         """``(x, y, z, h, k, l)`` strings of each row's operator, ``None`` where unreadable."""
         forms = []
+        structure = getattr(self.session, "structure", None)
         for op, _ in rows:
             try:
-                R = rotation(op.strip(), "hkl" if any(c in op.lower() for c in "hkl") else "xyz")
+                R = parse_operator(op, structure)
                 forms.append((format_operator(R), format_operator(hkl_matrix(R), "hkl")))
             except (ValueError, ZeroDivisionError, IndexError):
                 forms.append(None)
@@ -217,8 +235,57 @@ class DataModel(BaseModel):
         invalid = sum(key(R) not in valid for R in group)
         return group, invalid
 
+    def counts(self):
+        """
+        Counts and exposure of the displayed volume, for Poisson fits.
+
+        Returns a dict with ``N``, ``E`` (and, with a measured background,
+        its counts ``Nb``, exposure ``Eb`` and ``scale``) and a ``source``
+        description, or ``None`` when the bins are not Poisson counts over
+        a known exposure:
+
+        * data and normalization, the data errors equal to the counts
+          (unweighted events): ``N`` the data, ``E`` the normalization. A
+          subtracted background must be counts as well (errors equal to
+          its counts), over its own normalization or, subtracted before
+          normalizing, over the data's;
+        * a volume reduced by the Poisson maximum-likelihood estimator
+          (:math:`I = N/E`, :math:`\sigma^2 = \max(N, 1)/E^2`), from which
+          both are recovered exactly
+          (:func:`~rmc_discord.data.volume.poisson_counts`), without a
+          background.
+        """
+        if self.display is None:
+            return None
+
+        def counted(v):
+            ok = np.isfinite(v.signal) & np.isfinite(v.variance)
+            return bool(ok.any()) and np.allclose(v.variance[ok], v.signal[ok], rtol=1e-6, atol=1e-9)
+
+        data, norm, sub = self.data, self.norm, self.subtract
+        if norm is not None:
+            if not counted(data):
+                return None
+            out = dict(N=data.signal, E=norm.signal, source="data counts over the normalization")
+            if sub is None:
+                return out
+            if not counted(sub) or self.mode == "after":
+                return None
+            Eb = self.subtract_norm.signal if self.mode == "own norm" else norm.signal
+            out.update(Nb=sub.signal, Eb=Eb, scale=float(self.scale),
+                       source="data and background counts over their normalizations")
+            return out
+        if sub is not None:
+            return None
+        try:
+            N, E = volume.poisson_counts(self.display)
+        except ValueError:
+            return None
+        return dict(N=N, E=E, source="recovered from I and σ (maximum-likelihood reduction)")
+
     def sample(self, q_min, q_max, bragg_radius, rings, f_sys, merge, held_out, planes=(), symmetry=None,
-               twins=None, seed=0, progress=None):
+               twins=None, seed=0, fences=None, rods=None, strong=None, h_max=None,
+               progress=None):
         """
         Observations from the displayed volume (bins as measured).
 
@@ -226,20 +293,47 @@ class DataModel(BaseModel):
         group) are merged (``merge`` "mean" or "first"); the Bragg peaks
         of all ``twins`` domains are masked and the fit averages the model
         over them. A fraction is held out.
+
+        ``fences`` is ``None`` (whole Bragg spheres) or ``(k, on,
+        radius)``: mask only the Tukey-fence outliers (factor ``k``) inside
+        each sphere, judged on the data (``on="data"``) or on the
+        normalized background volume (``"background"``, e.g. the
+        high-temperature data of a difference), and with the background
+        also on the data within ``radius`` (or not, ``None``). ``rods``
+        excludes rods (:func:`~rmc_discord.pairs.sampling.rod_mask`);
+        ``strong`` ``(fraction, radius)`` the neighbourhoods of the
+        strongest Bragg peaks (:func:`~rmc_discord.pairs.sampling.strong_bragg_mask`);
+        ``h_max`` keeps the bins with every \|index\| up to it.
         """
         if progress:
+            progress("Checking for counts and exposure.", 10)
+        counts = self.counts() or {}
+        if progress:
             progress("Masking and merging equivalent bins.", 20)
+        outlier = reference = signal_radius = None
+        if fences is not None:
+            outlier, on, signal_radius = fences
+            if on == "background":
+                reference = self.background_volume()
+                if reference is None:
+                    raise ValueError("fences judged on the background need a loaded background")
         obs = from_volume(self.display, self.session.structure, bragg_radius=bragg_radius, q_range=(q_min, q_max),
+                          bragg_outlier=outlier, bragg_reference=reference, bragg_signal_radius=signal_radius,
+                          rods=rods, strong=strong, h_max=h_max,
                           rings=rings, merge=merge, symmetry=symmetry, twins=twins, error_floor=f_sys,
                           held_out=held_out, seed=seed,
-                          planes=planes)
+                          planes=planes, counts=counts.get("N"), exposure=counts.get("E"),
+                          background_counts=counts.get("Nb"), background_exposure=counts.get("Eb"),
+                          background_scale=counts.get("scale", 1.0))
         if progress:
             progress("Sampled!", 100)
         info = obs.info
         summary = dict(points=len(obs), bins=info["bins"], bragg=info.get("bragg", 0), rings=info.get("rings", 0),
-                       planes=info.get("planes", 0), held=int(obs.held.sum()), masked=info["masked"],
+                       planes=info.get("planes", 0), rods=info.get("rods", 0), strong=info.get("strong", 0), held=int(obs.held.sum()),
+                       masked=info["masked"],
                        symmetry=info.get("symmetry"), domains=len(info.get("twins") or ()),
-                       fractions=[f for _, f in info.get("twins") or ()])
+                       fractions=[f for _, f in info.get("twins") or ()],
+                       counts=counts.get("source"), counts_info=info.get("counts"), poisson=counts or None)
         return obs, summary
 
     # ------------------------------------------------------------------
@@ -526,7 +620,8 @@ class DataModel(BaseModel):
             layers = [dict(points=points, scalars=np.log10(np.maximum(y, floor)), name="log10 I")]
         masked = getattr(self, "masked", None)
         if masks and masked is not None:
-            for key, rgb in (("bragg", "red"), ("rings", "orange"), ("planes", "purple")):
+            for key, rgb in (("bragg", "red"), ("rings", "orange"), ("planes", "purple"), ("rods", "magenta"),
+                             ("strong", "darkred")):
                 hkl = masked.get(key)
                 if hkl is not None and len(hkl):
                     layers.append(dict(points=hkl[subset(len(hkl))] @ self.crystal.B.T, color=rgb, name=key))

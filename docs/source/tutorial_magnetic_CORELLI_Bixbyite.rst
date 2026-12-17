@@ -1,14 +1,15 @@
-Magnetic Correlations with Bixbyite Data
-========================================
+Magnetic Correlations of Bixbyite
+=================================
 
-This tutorial refines the short-range magnetic order of bixbyite,
+This tutorial refines the short-range spin correlations of bixbyite,
 :math:`\mathrm{(Fe,Mn)_2O_3}`, measured on CORELLI. The magnetic diffuse
-scattering is isolated by subtracting a 300 K paramagnetic volume from a
-6 K volume; the refinement rotates the spins of the Fe/Mn sites of a
-:math:`10\times10\times10` supercell against the difference. The same
-refinement without the interface is ``examples/bixbyite.py``.
+scattering is isolated by subtracting a 300 K volume from a 6 K volume,
+and the isotropic correlations :math:`\langle\mathbf{S}_i\cdot\mathbf{S}_j\rangle`
+of the Fe/Mn sites are refined directly, one value per symmetry orbit of
+pairs, out to 22 Å. The same refinement without the interface is
+``examples/bixbyite_figure.py``.
 
-Files (under ``bixbyite_CORELLI``):
+Files (under ``bixbyite``):
 
 - ``bixbyite.cif``: average structure, space group :math:`Ia\bar{3}`
 - ``bixbyite_006K_...nxs``: 6 K volume, symmetrized in :math:`m\bar{3}`
@@ -17,161 +18,125 @@ Files (under ``bixbyite_CORELLI``):
 Step 1: Load the average structure
 ----------------------------------
 
-In the **Structure** application, on the **Average Structure** tab:
-
-- Click **Load CIF** and choose ``bixbyite.cif``.
-- The lattice and space group fill in, and the table lists the
-  asymmetric unit: Fe1/Mn1 share the :math:`8a` site and Mn2/Fe2 the
-  :math:`24d` site, with their refined occupancies.
-- The 3D view shows the unit cell. Sites not selected for disorder are
-  drawn faded.
+In the **Structure** application, on the **Average Structure** tab, click
+**Load CIF** and choose ``bixbyite.cif``. The lattice and space group fill
+in, and the table lists the asymmetric unit: Fe1/Mn1 share the
+:math:`8b` site and Fe2/Mn2 the :math:`24d` site.
 
 .. figure:: Bixbyite_structure_cif.png
    :align: center
 
    Bixbyite unit cell loaded from the CIF.
 
-Step 2: Build the supercell
----------------------------
+Step 2: Build the pair model
+----------------------------
 
-- In the **Use** column, check **Fe1** and **Fe2**. Their sites become
-  the disordered sites; Mn1 and Mn2, on the same positions, are included
-  with them as the other occupants of each site.
-- On the **Supercell** tab, enter the magnetic ions,
-  ``Fe1: Fe3+; Mn1: Mn3+; Fe2: Fe3+; Mn2: Mn3+``, and the moments,
-  ``Fe3+: 5.92; Mn3+: 4.90`` (:math:`\mu_\mathrm{B}`).
-- Set :math:`N_1=N_2=N_3=10`, the seed to 0, and uncheck
-  **Initial Displacements from ADPs**: only the spins are refined.
-- Click **Build Supercell**. The occupant table lists each kind on each
-  site with its fraction, scattering length, and moment.
+Only the spins are refined, so no site is checked for occupational
+disorder. On the **Pair Model** tab:
 
-.. figure:: Bixbyite_structure_supercell.png
+- Uncheck **Occupancy** (and the other structural channels).
+- Under **Magnetic correlations**, choose the **Isotropic** model and
+  check **Difference data**: the single-ion (self) term is the same at
+  both temperatures and cancels in the difference.
+- Check the four Fe/Mn sites with their ions, Fe\ :sup:`3+` and
+  Mn\ :sup:`3+`, in their **high spin** states (5.92 and 4.90
+  :math:`\mu_\mathrm{B}`). Sites on the same position are one magnetic
+  site with a mixed form factor and moment.
+- Set the **Pair range** to 22 Å and click **Build Model**. The table
+  lists the spin channel: 624 pair orbits, 434 of them free after the
+  symmetry constraints.
+
+.. figure:: Bixbyite_structure_model.png
    :align: center
 
-   The :math:`10\times10\times10` supercell (32,000 atoms on the Fe/Mn
-   sites).
+   The isotropic spin model to 22 Å.
 
 .. note::
 
-   The supercell size sets the reciprocal-space resolution: the model is
-   evaluated on a grid of spacing :math:`1/N_i` along each axis. Start
-   small and increase it if the diffuse features are not resolved; larger
-   supercells take more memory and time.
+   The pair range is chosen by the held-out :math:`\chi^2` (Step 5): it
+   falls from 5.77 at 6 Å to 2.04 at 22 Å and no further beyond.
 
 Step 3: Load the data
 ---------------------
 
-In the **Data** application, on the **Load & Sample** tab:
+In the **Data** application, on the **Load & Sample** tab, set **Data**
+to the 6 K volume and **Background** to the 300 K volume (both are
+already normalized), and click **Load NXS**. The displayed volume is the
+difference.
 
-- Set **Data** to the 6 K volume and **Subtract** to the 300 K volume
-  (no normalization is needed: both are already normalized).
-- Click **Load NXS**. The grid, the range of each axis, and the measured
-  fraction are reported.
+Then set the observations:
+
+- **|Q|** from 0.3 to 7 Å\ :sup:`-1` and a **Bragg radius** of
+  0.2 Å\ :sup:`-1`.
+- **Tukey fences** :math:`k = 1.5` on the **Background**: inside each
+  Bragg sphere only the bins above :math:`Q_3 + 1.5\,\mathrm{IQR}` of the
+  300 K volume are masked (the peak and its tails), not the whole
+  sphere, so the magnetic diffuse scattering close to the peaks is kept.
+- **Merge**: one per orbit, as the data are symmetrized.
+- **Relative error floor** 0 and **Held out** 0.5.
 
 .. figure:: Bixbyite_data_load.png
    :align: center
 
-   The 6 K - 300 K difference volume loaded.
+   The 6 K - 300 K difference loaded, with the sampling settings.
 
-Step 4: Sample at the commensurate points
------------------------------------------
+Step 4: Sample
+--------------
 
-- The refinement compares the model with the data only at the
-  supercell's commensurate points, :math:`\boldsymbol{h}=\boldsymbol{m}/N`.
-- Set the **Bragg radius** to 0.15 r.l.u. along each axis to exclude the
-  points near Bragg peaks, and the **Relative error floor** to 0.03, a
-  systematic error added to the statistical one.
-- Click **Sample**. The 3D view shows the sampled points, colored by
-  intensity; the **Slice** tab shows a plane of the data, here
-  :math:`(hk0)`, with **Show Sampled Points** marking the points used.
+Click **Sample**. On the **Slice** tab, **Show Masked Points** marks the
+masked bins (red), and the 3-D view shows the observations in the
+fundamental domain with the masks.
 
 .. figure:: Bixbyite_data_sample.png
    :align: center
 
-   Sampled points (left) and the :math:`(hk0)` plane of the difference
-   (right).
+   The :math:`l = 0` plane of the difference with the masked Bragg bins.
 
-Step 5: Set up the refinement
------------------------------
-
-In the **Refinement** application, on the **Setup** tab:
-
-- Under **Scattering**, uncheck **Nuclear**, check **Magnetic**, and set
-  **Offset** to **Paramagnetic**: the 300 K reference contains the
-  paramagnetic scattering of uncorrelated spins, so the same term is
-  subtracted from the calculated intensity before it is compared with the
-  difference.
-- Under **Moves**, give **Spin** weight 1 and the rest 0, with a
-  **Spin cone** of 60°, the largest rotation of one move. No site is
-  displacive.
-- Under **Model**, use a **Constant** background.
-- Under **Validation**, hold out a fraction of 0.1 of the points.
-- Click **Initialize Refinement**. The pool and held-out sizes are
-  reported with the chi-square of the background alone, the baseline the
-  refinement has to beat.
-
-.. figure:: Bixbyite_refinement_setup.png
-   :align: center
-
-   The refinement set up for spins only.
-
-Step 6: Anneal
+Step 5: Refine
 --------------
 
-On the **Anneal** tab:
+In the **Refinement** application, keep the **Radial** background with
+knots every 0.9 Å\ :sup:`-1`, set the **Relative ridge** to
+:math:`10^{-6}` (nearly collinear long-range orbits), and click **Refine
+Correlations**. The fit reports the training and held-out
+:math:`\chi^2/N` (1.95 and 2.04) and the rank, and the plane on the
+left compares the observed and calculated intensities and the
+normalized residual.
 
-- Set 40 rounds of 2 sweeps, a cooling factor of 0.9 per round, and leave
-  the **Temperature** blank to calibrate it.
-- Use minibatches of 100,000 points, redrawn every sweep, and adapt the
-  spin cone toward an acceptance of 0.3.
-- Click **Run**. At every check, the upper plot shows the score, the
-  held-out chi-square relative to that of the background alone, with the
-  best check starred; the lower plot shows the reduced chi-square of the
-  held-out and pool points. The table lists each check with the
-  temperature, scale, and acceptance rates, and the console shows the log.
-  **Stop** ends the anneal after the current round; the best
-  configuration is kept.
-
-.. figure:: Bixbyite_refinement_anneal.png
+.. figure:: Bixbyite_refinement_fit.png
    :align: center
 
-   Annealing progress: held-out score below 1 means the spins fit better
-   than no model.
+   Observed, calculated and residual intensity on :math:`l = 0`.
 
-Step 7: Spin-pair correlations
-------------------------------
+Step 6: Correlations
+--------------------
 
-In the **Correlations** application:
+In the **Correlations** application the spin correlations of every pair
+are shown in 3-D. The **Slice** tab shows a plane of pair vectors, here
+:math:`(0,0,1)\cdot[x,y,z] = 0`; the **Shells** tab plots the values
+against distance with their esds. With difference data the
+correlations are known up to the scale of the data (arbitrary units);
+the nearest neighbours are antiferromagnetic.
 
-- Choose **Spin** and click **Compute**. The correlations are averaged
-  over the space group and normalized.
-- The 3D view shows the correlation of each neighbor vector: red for
-  ferromagnetic, blue for antiferromagnetic, sized by magnitude.
-
-.. figure:: Bixbyite_correlations_compute.png
+.. figure:: Bixbyite_correlations_slice.png
    :align: center
 
-   Spin-pair correlations in three dimensions.
-
-- The **Shells** tab plots the correlations against distance, for all
-  pairs or one pair of sites, with the table of shells.
+   Refined :math:`\langle\mathbf{S}_i\cdot\mathbf{S}_j\rangle` in the
+   :math:`z = 0` plane.
 
 .. figure:: Bixbyite_correlations_shells.png
    :align: center
 
-   Spin-pair correlations against distance.
+   The same correlations against distance.
 
-Step 8: Recalculate the diffuse scattering
-------------------------------------------
+Step 7: Recalculate
+-------------------
 
-In the **Recalculation** application:
-
-- Choose **Spin**, the :math:`(hk0)` plane (**Axis 1/2**, slice 0), and
-  click **Recalculate**. The magnetic diffuse scattering is calculated
-  from the correlations, out to the largest distance the supercell
-  supports, and compared with the data in the same plane.
+In the **Recalculation** application, choose **Axis 1/2** at 0 and click
+**Recalculate**: the model is evaluated on every measured bin of the
+plane and compared with the data.
 
 .. figure:: Bixbyite_recalculation.png
    :align: center
 
-   Data (left) and recalculated (right) :math:`(hk0)` plane.
+   Data and model on :math:`l = 0`.

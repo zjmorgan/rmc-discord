@@ -32,6 +32,9 @@ class RefinementPresenter(BasePresenter):
         settings = self.view.get_settings()
         if settings is None:
             return self.update_invalid()
+        if settings.likelihood == "poisson" and not s.sample.poisson:
+            return self.update_status("A Poisson fit needs counts and exposure: the sampled data have none "
+                                      "(subtracted background, or weighted or estimated errors).")
         self.view.set_running(True)
         self.update_processing("Refining correlations.", 2)
         self.run_task(self.model.fit, self.fit_complete, settings, finished=lambda: self.view.set_running(False))
@@ -45,10 +48,23 @@ class RefinementPresenter(BasePresenter):
         self.view.set_fit_info(f"Train χ² {record['chi2_train']:.4g} on {record['n_train']:,}, held-out χ² "
                                f"{record['chi2_test']:.4g} on {record['n_test']:,} observations; rank {record['free']}"
                                + (f"; {record['ties']} indistinguishable orbits tied." if record["ties"] else ".")
+                               + (f" Poisson: {record['stats']['passes']} passes, deviance/N "
+                                  f"{record['stats']['deviance'] / max(record['n_train'], 1):.4g}; χ² is Pearson's "
+                                  "(model variance)." if record.get("stats") else "")
+                               + self._scan_note(record.get("scan"))
                                + self._realizability_note(record.get("realizability"))
                                + "".join(f"\nWarning: {note}" for note in record.get("notes", ())))
         self.update_comparison()
         self.update_complete(f"Refined in {record['seconds']:.1f} s.")
+
+    @staticmethod
+    def _scan_note(scan):
+        """The participation scan, best first."""
+        if not scan:
+            return ""
+        lines = [f"{' + '.join(m['units']) or 'none'}: rank {m['rank']}, train χ² {m['chi2_train']:.4g}, "
+                 f"held-out χ² {m['chi2_test']:.4g}" for m in scan]
+        return "\nParticipation scan (kept the first):\n    " + "\n    ".join(lines)
 
     @staticmethod
     def _realizability_note(report):

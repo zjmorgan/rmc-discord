@@ -291,3 +291,30 @@ def test_fit_can_be_cancelled(tetragonal, after):
         model.fit(obs, background="polynomial", degree=1, pilot=100, tile=50, cancelled=cancelled)
     assert len(calls) == after + 1
     assert model.fit(obs, background="polynomial", degree=1, pilot=100, tile=50).chi2_test > 0
+
+
+@pytest.mark.parametrize("pilot", [None, "fast"])
+def test_participation_scan(tetragonal, pilot):
+    # every unit combination from one set of normal equations: all units on is the plain fit,
+    # a unit switched off has zero coefficients on its pairs (fixed ones stay)
+    model = PairModel(tetragonal, ModelSpec(r_max=6.0, cluster_distance=1.0))
+    obs, _ = synthetic(model, np.random.default_rng(5))
+    li, lj = model.column_labels()
+    labels = sorted({l for l in np.concatenate([li, lj]) if l is not None})
+    assert len(labels) >= 2
+    units = {"A": labels[:1], "B": labels[1:]}
+    kw = dict(background="polynomial", degree=1, pilot=None if pilot is None else int((~obs.held).sum()) - 1)
+    plain = model.fit(obs, **kw)
+    fit = model.fit(obs, units=units, **kw)
+    assert len(fit.scan) == 4
+    assert fit.scan[0]["chi2_test"] == min(m["chi2_test"] for m in fit.scan)
+    assert np.isclose(fit.chi2_test, fit.scan[0]["chi2_test"], rtol=1e-10)
+    both = next(m for m in fit.scan if set(m["units"]) == {"A", "B"})
+    assert np.isclose(both["chi2_test"], plain.chi2_test, rtol=1e-8)
+    assert fit.scan[0]["units"] == ("A", "B")  # the data were made with every pair correlated
+    fixed = model.blocks[0].fixed[0]
+    for m in fit.scan:
+        for name, members in units.items():
+            if name not in m["units"]:
+                touched = np.flatnonzero(np.isin(li, members) | np.isin(lj, members))
+                assert np.allclose(m["c"][np.setdiff1d(touched, fixed)], 0, atol=1e-10)

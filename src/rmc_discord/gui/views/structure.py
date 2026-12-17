@@ -16,6 +16,7 @@ from qtpy.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -172,6 +173,21 @@ class StructureView(BaseView):
         self.direction_line.setEnabled(False)
         self.restrict_combo.currentIndexChanged.connect(lambda i: self.direction_line.setEnabled(i > 0))
         rows.addLayout(row(QLabel("Displacements:"), self.restrict_combo, self.direction_line))
+        self.size_range_spin = _optional_spin(self, "Pair range")
+        self.size_range_spin.setToolTip("Pair range of the size-effect and displacement channels, when shorter than\n"
+                                        "the occupancy range (occupancy correlations can reach further than the\n"
+                                        "displacements they drive).")
+        self.neighbours_line = QLineEdit()
+        self.neighbours_line.setPlaceholderText("e.g. S1 S2 S3")
+        self.neighbours_line.setToolTip(
+            "Fully occupied sites displaced by the occupancy of the checked sites: one symmetry-allowed\n"
+            "size-effect vector per pair orbit of a checked and a neighbour site (no mode of the neighbours\n"
+            "is assumed).")
+        self.neighbour_range_spin = _optional_spin(self, "Pair range")
+        self.neighbours_line.setMaximumWidth(130)
+        rows.addLayout(row(QLabel("Size-effect range:"), self.size_range_spin, stretch=True))
+        rows.addLayout(row(QLabel("Neighbour sites:"), self.neighbours_line, QLabel("to"), self.neighbour_range_spin,
+                           stretch=True))
         layout.addWidget(channel_box)
 
         magnetic_box = QGroupBox("Magnetic correlations")
@@ -179,7 +195,13 @@ class StructureView(BaseView):
         self.magnetic_combo = QComboBox(self)
         self.magnetic_combo.addItems(["None", "Isotropic", "Tensor"])
         self.difference_box = QCheckBox("Difference data (self term cancels)", self)
-        rows.addLayout(row(QLabel("Model:"), self.magnetic_combo, self.difference_box))
+        self.free_self_box = QCheckBox("Free self term", self)
+        self.free_self_box.setToolTip(
+            "With difference data, refine the magnetic self term instead of cancelling it: the single-ion\n"
+            "anisotropy (crystal-field populations) can change between the two temperatures.")
+        self.free_self_box.setEnabled(False)
+        self.difference_box.toggled.connect(self.free_self_box.setEnabled)
+        rows.addLayout(row(QLabel("Model:"), self.magnetic_combo, self.difference_box, self.free_self_box))
         # plain widgets in a grid, not cell widgets of a QTableWidget: editing a spin box
         # embedded in a table cell crashed Qt on Wayland when focus moved on (Tab)
         self.magnetic_grid_widget = QWidget()
@@ -224,6 +246,54 @@ class StructureView(BaseView):
                                   self.r_b_spin, self.axes_labels[1], self.r_c_spin, self.per_axis_box,
                                   QLabel("Cluster distance:"), self.cluster_spin, stretch=True, end=self.build_button))
         self._toggle_axes(False)
+        self.cylinder_box = QCheckBox("Also pairs along [x y z]", self)
+        self.cylinder_box.setToolTip("Add the pairs inside a cylinder about a lattice direction, beyond the pair\n"
+                                     "range: long correlations along a chain or a stacking axis.")
+        self.cylinder_axis_line = QLineEdit("0 0 1")
+        self.cylinder_axis_line.setMaximumWidth(80)
+        self.cylinder_radius_spin, self.cylinder_length_spin = _range_spin(self), _range_spin(self)
+        self.cylinder_radius_spin.setValue(3.0)
+        self.cylinder_length_spin.setRange(1.0, 1000.0)
+        self.cylinder_length_spin.setValue(30.0)
+        widgets = (self.cylinder_axis_line, self.cylinder_radius_spin, self.cylinder_length_spin)
+        for w in widgets:
+            w.setEnabled(False)
+            self.cylinder_box.toggled.connect(w.setEnabled)
+        self.cylinder_axis_line.setMaximumWidth(60)
+        self.cylinder_radius_spin.setToolTip("Distance from the axis (Å).")
+        self.cylinder_length_spin.setToolTip("Pairs up to this distance along the axis, either way (Å).")
+        box_layout.addLayout(row(self.cylinder_box, self.cylinder_axis_line, QLabel("radius"),
+                                 self.cylinder_radius_spin, QLabel("up to"), self.cylinder_length_spin,
+                                 stretch=True))
+        self.stacking_box = QCheckBox("Rigid-layer stacking:", self)
+        self.stacking_box.setToolTip(
+            "Stacking correlations of rigid layers along c: g_Δ(E) = P_Δ(E) − P∞_Δ(E), the probability that\n"
+            "two layers Δ apart differ in lateral offset by E (thirds of a and b), minus its long-range value,\n"
+            "one coefficient per symmetry orbit. The rods get a Gaussian in-plane profile of coherence length ξ,\n"
+            "averaged over each bin. Combine with no site channels for a pure stacking model.")
+        self.layers_spin = QSpinBox(self)
+        self.layers_spin.setRange(1, 12)
+        self.layers_spin.setValue(3)
+        self.layers_spin.setToolTip("Layers per cell along c (3 for a rhombohedral stack in hexagonal axes).")
+        self.layer_z_line = QLineEdit("0")
+        self.layer_z_line.setMaximumWidth(60)
+        self.layer_z_line.setToolTip("Fractional height of one layer (e.g. 1/3); atoms within half a layer spacing "
+                                     "belong to it.")
+        self.delta_spin = QSpinBox(self)
+        self.delta_spin.setRange(1, 60)
+        self.delta_spin.setValue(6)
+        self.delta_spin.setToolTip("Largest layer separation Δ refined.")
+        self.xi_spin = _range_spin(self)
+        self.xi_spin.setRange(1.0, 1000.0)
+        self.xi_spin.setValue(20.0)
+        self.xi_spin.setToolTip("In-plane coherence length of the rods (Å).")
+        widgets = (self.layers_spin, self.layer_z_line, self.delta_spin, self.xi_spin)
+        for w in widgets:
+            w.setEnabled(False)
+            self.stacking_box.toggled.connect(w.setEnabled)
+        box_layout.addLayout(row(self.stacking_box, self.layers_spin, QLabel("layers per cell at z ="),
+                                 self.layer_z_line, QLabel("Δ up to"), self.delta_spin, QLabel("ξ"), self.xi_spin,
+                                 stretch=True))
         layout.addWidget(range_box)
 
         model_box = QGroupBox("Coefficients of the model")
@@ -434,6 +504,38 @@ class StructureView(BaseView):
         return (channels, magnetic, self.get_range(), self.cluster_spin.value(), (axis, plane),
                 self.difference_box.isChecked())
 
+    def get_model_options(self):
+        """
+        Further :class:`~rmc_discord.pairs.workflow.ModelSpec` fields:
+        ``cylinder``, ``size_r_max``, ``neighbours``, ``neighbour_r_max`` and
+        ``free_self`` (``ValueError`` for an unreadable axis).
+        """
+        options = {}
+        if self.cylinder_box.isChecked():
+            axis = tuple(float(v) for v in self.cylinder_axis_line.text().replace(",", " ").split())
+            if len(axis) != 3 or not any(axis):
+                raise ValueError("the cylinder axis needs three components, not all zero")
+            options["cylinder"] = (axis, self.cylinder_radius_spin.value(), self.cylinder_length_spin.value())
+        if self.size_range_spin.value() > 0:
+            options["size_r_max"] = self.size_range_spin.value()
+        neighbours = self.neighbours_line.text().replace(",", " ").split()
+        if neighbours:
+            options["neighbours"] = neighbours
+            if self.neighbour_range_spin.value() > 0:
+                options["neighbour_r_max"] = self.neighbour_range_spin.value()
+        if self.difference_box.isChecked() and self.free_self_box.isChecked():
+            options["free_self"] = True
+        if self.stacking_box.isChecked():
+            from fractions import Fraction
+
+            try:
+                z0 = float(Fraction(self.layer_z_line.text().strip()))
+            except (ValueError, ZeroDivisionError):
+                raise ValueError("the layer height is a fraction, e.g. 1/3") from None
+            options["stacking"] = dict(n_layers=self.layers_spin.value(), z0=z0, delta_max=self.delta_spin.value(),
+                                       xi=self.xi_spin.value())
+        return options
+
     def _toggle_axes(self, on):
         for w in (self.axes_label, *self.axes_labels, self.r_b_spin, self.r_c_spin):
             w.setVisible(on)
@@ -560,6 +662,17 @@ class StructureView(BaseView):
                               name="pick_text")
         self.plotter.render()
         return message
+
+
+def _optional_spin(parent, special):
+    """A pair range in Angstrom where zero shows ``special`` (the default it falls back to)."""
+    spin = QDoubleSpinBox(parent)
+    spin.setRange(0.0, 200.0)
+    spin.setDecimals(2)
+    spin.setValue(0.0)
+    spin.setSuffix(" Å")
+    spin.setSpecialValueText(special)
+    return spin
 
 
 def _range_spin(parent):

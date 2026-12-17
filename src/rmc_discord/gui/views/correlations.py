@@ -364,8 +364,9 @@ class CorrelationsView(BaseView):
         ax.set_xlabel("r (Å)")
         minor_ticks(ax)
         unit = {"occupancy": "⟨δδ⟩", "displacement": "tr V (Å²)", "spin": "⟨S·S⟩",
-                "bond": "size effect along the bond (Å)"}.get(quantity, "")
-        ax.set_ylabel("correlation coefficient" if normalized and quantity not in ("spin", "bond") else unit)
+                "bond": "size effect along the bond (Å)",
+                "stacking": "g_Δ(E) (arb. units)"}.get(quantity, "")
+        ax.set_ylabel("correlation coefficient" if normalized and quantity not in ("spin", "bond", "stacking") else unit)
         self.shell_plot.draw()
 
         n = 0 if shells is None else len(shells["value"])

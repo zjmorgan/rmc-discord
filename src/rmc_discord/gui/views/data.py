@@ -44,7 +44,7 @@ def _cut_label(origin, direction, letters="hkl"):
     return "(" + ",".join(parts) + ")"
 
 
-TWIN_COLUMNS = ["Operator (x, y, z or h, k, l)", "x, y, z", "h, k, l", "Fraction"]
+TWIN_COLUMNS = ["Operator (x, y, z; h, k, l; or 60 [0,0,1])", "x, y, z", "h, k, l", "Fraction"]
 SYMMETRY_COLUMNS = ["Use", "x, y, z", "h, k, l", "Source"]
 
 
@@ -121,6 +121,34 @@ class DataView(BaseView):
         self.rings_box = QCheckBox("Mask powder rings", self)
         rows.addLayout(row(QLabel("|Q| from"), self.q_min_line, QLabel("to"), self.q_max_line, QLabel("Å⁻¹"),
                             QLabel("   Bragg radius:"), self.bragg_line, QLabel("Å⁻¹"), self.rings_box))
+        self.fence_line = short(QLineEdit(""), 50)
+        self.fence_line.setPlaceholderText("off")
+        self.fence_line.setValidator(QDoubleValidator(0.0, 100.0, 3, notation=QDoubleValidator.StandardNotation))
+        self.fence_line.setToolTip("Tukey's fences: inside each Bragg sphere mask only the bins above Q3 + k·IQR of\n"
+                                   "that sphere (the peak and its tails) instead of the whole sphere, e.g. k = 1.5.\n"
+                                   "Empty: mask the whole sphere.")
+        self.fence_combo = QComboBox(self)
+        self.fence_combo.addItems(["Data", "Background", "Background and data"])
+        self.fence_combo.setToolTip("Intensities the fences are found on. Background: the subtracted volume (e.g. the\n"
+                                    "high-temperature data of a difference, whose peaks are strong and whose diffuse\n"
+                                    "scattering is weak). Background and data: also on the data within the radius\n"
+                                    "given, which catches peaks that do not subtract.")
+        self.fence_radius_line = short(_line("0.25", 0, 10))
+        self.fence_radius_line.setEnabled(False)
+        self.fence_combo.currentIndexChanged.connect(lambda i: self.fence_radius_line.setEnabled(i == 2))
+        rows.addLayout(row(QLabel("Tukey fences k:"), self.fence_line, QLabel("on"), self.fence_combo,
+                           QLabel("data radius:"), self.fence_radius_line, QLabel("Å⁻¹"), stretch=True))
+        self.strong_line = short(QLineEdit(""), 50)
+        self.strong_line.setPlaceholderText("off")
+        self.strong_line.setValidator(QDoubleValidator(0.0, 1.0, 6, notation=QDoubleValidator.StandardNotation))
+        self.strong_line.setToolTip("Also mask the bins within the radius given of the Bragg positions (of every twin\n"
+                                    "domain) whose |F|² exceeds this fraction of the largest, e.g. 0.05: the tails\n"
+                                    "of the strongest peaks reach beyond the Bragg radius. Applied after the powder\n"
+                                    "rings. Empty: off.")
+        self.strong_radius_line = short(_line("0.5", 0, 10))
+        self.strong_radius_line.setToolTip("Radius (Å⁻¹) of the mask of the strong peaks.")
+        rows.addLayout(row(QLabel("Strong peaks: |F|² above"), self.strong_line, QLabel("of the largest, within"),
+                           self.strong_radius_line, QLabel("Å⁻¹"), stretch=True))
         self.merge_combo = QComboBox(self)
         self.merge_combo.addItems(["Mean of Equivalents", "One per Orbit (symmetrized data)", "None"])
         self.symmetry_summary = QLabel("Load a CIF for the symmetry operators.")
@@ -130,7 +158,25 @@ class DataView(BaseView):
         self.planes_line.setPlaceholderText("e.g. l = 0 ± 0.15; [1,1,0] = 2 ± 0.1 (r.l.u.)")
         self.planes_line.setToolTip("Exclude slabs |h·n − value| ≤ half width (and their symmetry equivalents), "
                                     "e.g. artefacts in the l = 0 plane. Separate several with ';'.")
-        rows.addLayout(row(QLabel("Exclude planes:"), self.planes_line))
+        self.h_max_line = short(QLineEdit(""), 50)
+        self.h_max_line.setPlaceholderText("off")
+        self.h_max_line.setValidator(QDoubleValidator(0.0, 1000.0, 3, notation=QDoubleValidator.StandardNotation))
+        self.h_max_line.setToolTip("Keep only the bins with |h|, |k| and |l| up to this value (r.l.u.): a cube in\n"
+                                   "Miller indices, e.g. the region measured completely. Empty: no limit.")
+        rows.addLayout(row(QLabel("Exclude planes:"), self.planes_line, QLabel("   |h|, |k|, |l| ≤"),
+                           self.h_max_line))
+        self.rod_axis_combo = QComboBox(self)
+        self.rod_axis_combo.addItems(["h", "k", "l"])
+        self.rod_axis_combo.setCurrentIndex(2)
+        self.rods_line = QLineEdit()
+        self.rods_line.setPlaceholderText("e.g. h+k=2n, k≠3n (empty: no rods)")
+        self.rods_line.setToolTip("Exclude rods along a Miller axis through the integer positions of the other two\n"
+                                  "indices that meet these reflection conditions (e.g. stacking-fault rods).")
+        self.rod_width_lines = [short(_line("0.05", 0, 1), 50) for _ in range(2)]
+        for line in self.rod_width_lines:
+            line.setToolTip("Half width of the rods (r.l.u.) along the other two indices, in order.")
+        rows.addLayout(row(QLabel("Exclude rods along"), self.rod_axis_combo, QLabel("at"), self.rods_line,
+                           QLabel("±"), *self.rod_width_lines, QLabel("r.l.u.")))
         self.f_sys_line = short(_line("0.03", 0, 1))
         self.held_line = short(_line("0.1", 0, 0.9))
         self.sample_button = QPushButton("Sample", self)
@@ -341,8 +387,10 @@ class DataView(BaseView):
         self.twin_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.twin_table.setToolTip("The model is averaged over the domains with these fractions, and the Bragg "
                                    "peaks of every domain are masked. Give a domain's operator on x, y, z "
-                                   "(direct) or on h, k, l (reciprocal, as Mantid's transformHKL); both "
-                                   "forms are shown. The fractions sum to 1: the main domain takes "
+                                   "(direct) or on h, k, l (reciprocal, as Mantid's transformHKL), or as "
+                                   "an axis-angle rotation such as '60 [0,0,1]' (degrees about a direct "
+                                   "lattice direction, using the cell metric: pseudo-merohedral twins). The "
+                                   "x, y, z and h, k, l forms are shown. The fractions sum to 1: the main domain takes "
                                    "1 minus the others.")
         rows.addWidget(self.twin_table)
         self.twin_condition_label = QLabel("")
@@ -580,6 +628,45 @@ class DataView(BaseView):
                 self.rings_box.isChecked(), float(self.f_sys_line.text()), merge,
                 float(self.held_line.text()), planes)
 
+    def get_rods(self):
+        """``None`` or ``(axis, conditions, half_widths)`` of :func:`~rmc_discord.pairs.sampling.rod_mask`."""
+        text = self.rods_line.text().strip()
+        if not text:
+            return None
+        from rmc_discord.pairs.sampling import parse_conditions
+
+        conditions = parse_conditions(text)  # ValueError for unreadable text
+        if not all(line.hasAcceptableInput() for line in self.rod_width_lines):
+            raise ValueError("give the half widths of the rods")
+        return self.rod_axis_combo.currentIndex(), conditions, tuple(float(l.text()) for l in self.rod_width_lines)
+
+    def get_h_max(self):
+        """``None`` or the largest |h|, |k|, |l| kept (r.l.u.)."""
+        text = self.h_max_line.text().strip()
+        return float(text) if text and float(text) > 0 else None
+
+    def get_strong(self):
+        """``None`` or ``(fraction, radius)`` of :func:`~rmc_discord.pairs.sampling.strong_bragg_mask`."""
+        text = self.strong_line.text().strip()
+        if not text or float(text) <= 0:
+            return None
+        if not self.strong_radius_line.hasAcceptableInput():
+            raise ValueError("give the radius of the strong-peak mask")
+        return float(text), float(self.strong_radius_line.text())
+
+    def get_fences(self):
+        """``None`` (whole Bragg spheres) or ``(k, on, radius)`` for :meth:`DataModel.sample`."""
+        text = self.fence_line.text().strip()
+        if not text:
+            return None
+        k = float(text)
+        if k <= 0:
+            return None
+        mode = self.fence_combo.currentIndex()
+        if mode == 2 and not self.fence_radius_line.hasAcceptableInput():
+            raise ValueError("give the radius of the fences on the data")
+        return k, ("data", "background", "background")[mode], float(self.fence_radius_line.text()) if mode == 2 else None
+
     def get_slice(self):
         if not (self.slice_line.hasAcceptableInput() and self.thickness_line.hasAcceptableInput()):
             return None
@@ -607,7 +694,8 @@ class DataView(BaseView):
             step = max(1, len(points) // 50000)
             ax.scatter(points[::step, 0], points[::step, 1], s=0.5, c="k", alpha=0.3, transform=T + ax.transData)
         if masked:
-            for key, marker, color in (("bragg", "x", "red"), ("rings", "+", "orange"), ("planes", "_", "purple")):
+            for key, marker, color in (("bragg", "x", "red"), ("rings", "+", "orange"), ("planes", "_", "purple"),
+                                       ("rods", "|", "magenta"), ("strong", "x", "darkred")):
                 p = masked.get(key)
                 if p is not None and len(p):
                     ax.scatter(p[:, 0], p[:, 1], s=8, marker=marker, c=color, lw=0.6, transform=T + ax.transData,

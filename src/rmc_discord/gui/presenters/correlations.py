@@ -60,8 +60,8 @@ class CorrelationsPresenter(BasePresenter):
             return "⟨S·S⟩"
         if self.normalized:
             return "correlation coefficient"
-        return {"occupancy": "⟨δn δn⟩", "displacement": "tr V (Å²)", "bond": "size effect along the bond (Å)"}.get(
-            self.quantity, "")
+        return {"occupancy": "⟨δn δn⟩", "displacement": "tr V (Å²)", "bond": "size effect along the bond (Å)",
+                "stacking": "g_Δ(E) (arb. units)"}.get(self.quantity, "")
 
     def update_slice(self, *args):
         params, sl = self.view.get_filter(), self.view.get_slice()

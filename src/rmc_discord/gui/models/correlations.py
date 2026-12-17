@@ -10,6 +10,7 @@ NAMES = {
     "size effect": "Size Effect (along the bond, Å)",
     "displacement": "Displacement (tr V, Å²)",
     "spin": "Spin ⟨S·S⟩",
+    "stacking": "Stacking g_Δ(E)",
 }
 
 

@@ -29,8 +29,15 @@ Three properties of the volume are handled here:
 
 The data are 2/m symmetrized (one bin per Laue orbit is used).
 
+Poisson fits (``--likelihood poisson``) need a volume from the maximum-likelihood
+reduction (``parallel_reduction_norm.py``: I = N/E, sigma^2 = max(N, 1)/E^2), whose
+counts N and exposures E are recovered exactly; the counts are then modeled as
+E (model + b). ``--percentile P`` adds a fixed background b: the P-th percentile
+of |Q| shells (bins merged 2 x 2 x 2 first), added to the model, not subtracted.
+
 Usage: python cucrp2s6_xray.py [r_max ...] [--h-max 3] [--size-effect] [--scale s]
        [--volume file.nxs] [--background radial|polynomial|none]
+       [--likelihood gaussian|poisson] [--percentile 15]
        (default r_max 6 9 12; data under $DIFFUSE_DATA_ROOT/CuCrP2S6_230K)
 Writes cucrp2s6_xray/occupancy_<r_max>.h5 and shells_<r_max>.csv.
 """
@@ -46,7 +53,7 @@ from rmc_discord.analysis import write_shells
 from rmc_discord.crystal.structure import Crystal
 from rmc_discord.data import volume
 from rmc_discord.pairs import Structure
-from rmc_discord.pairs.sampling import from_volume
+from rmc_discord.pairs.sampling import from_volume, percentile_background
 from rmc_discord.pairs.workflow import ModelSpec, PairModel
 
 ROOT = Path(os.environ.get("DIFFUSE_DATA_ROOT", Path.home() / "git/discordant-parsimony/local_data")) / "CuCrP2S6_230K"
@@ -78,6 +85,9 @@ def main():
                    help="file in the data folder, e.g. CuCrP2S6_230K_xray_p15.nxs (15th-percentile |Q| background "
                         "subtracted)")
     p.add_argument("--background", default="radial", choices=["radial", "polynomial", "none"])
+    p.add_argument("--likelihood", default="gaussian", choices=["gaussian", "poisson"])
+    p.add_argument("--percentile", type=float, default=None,
+                   help="fixed background added to the model: this percentile of each |Q| shell")
     args = p.parse_args()
     out = Path("cucrp2s6_xray")
     out.mkdir(exist_ok=True)
@@ -98,9 +108,20 @@ def main():
           f"errors {errors} (+{ERROR_FLOOR:.0%} floor); {time.time() - t0:.0f} s")
 
     t0 = time.time()
+    poisson = args.likelihood == "poisson"
     obs = from_volume(v, structure, bragg_radius=BRAGG_RADIUS, q_range=Q_RANGE, h_max=args.h_max, merge="first",
-                      error_floor=ERROR_FLOOR, held_out=args.held_out, seed=0)
+                      error_floor=0.0 if poisson else ERROR_FLOOR, held_out=args.held_out, seed=0,
+                      counts="infer" if poisson else None)
     print(f"{obs.info['bins']} bins -> {len(obs)} observations ({obs.held.sum()} held out); {time.time() - t0:.0f} s")
+    if poisson:
+        print(f"  counts per observation: median {obs.info['counts']['median']:.0f}, "
+              f"{obs.info['counts']['zero']} zero")
+    offset = None
+    if args.percentile is not None:
+        offset, (q, value, _) = percentile_background(v, structure, args.percentile, width=0.05, coarsen=2,
+                                                      counts="infer" if poisson else None)
+        print(f"  {args.percentile:g}th-percentile background: {value[0]:.3g} at |Q| {q[0]:.2f} to "
+              f"{value[-1]:.3g} at {q[-1]:.2f} 1/A")
 
     for r_max in args.r_max:
         t = time.time()
@@ -108,7 +129,9 @@ def main():
                          radiation="xray")
         model = PairModel(structure, spec)
         fit = model.fit(obs, background=None if args.background == "none" else args.background, spacing=0.5,
-                        degree=0, scale=args.scale)
+                        degree=0, scale=args.scale, likelihood=args.likelihood, offset=offset)
+        if fit.stats is not None:
+            print(f"  Poisson: {fit.stats['passes']} passes, deviance/N {fit.stats['deviance'] / fit.n_train:.3f}")
         print(f"\nr_max {r_max:g} A: {model.n_coefficients} coefficients ({model.n_free} free), "
               f"train chi2/N {fit.chi2_train:.3f}, held-out chi2/N {fit.chi2_test:.3f}, scale "
               f"{fit.refinement.scale:.4g} ± {fit.refinement.scale_esd:.2g} ({time.time() - t:.0f} s)")

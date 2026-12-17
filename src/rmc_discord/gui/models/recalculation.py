@@ -43,6 +43,9 @@ class RecalculationModel(BaseModel):
         y = signal.ravel()
         Qn = np.linalg.norm(self.crystal.Q(hkl), axis=1)
         ok = np.isfinite(y) & (Qn >= q_min) & (Qn < q_max) & (Qn > 0)
+        h_max = s.sample.info.get("h_max") if s.sample is not None else None
+        if h_max is not None:  # the region the fit used
+            ok &= np.all(np.abs(hkl) <= h_max + 1e-9, axis=1)
         if bragg > 0:  # the same exclusion as the sampling: spheres (inverse Angstrom) around allowed peaks
             from rmc_discord.pairs.selection import bragg_mask
 

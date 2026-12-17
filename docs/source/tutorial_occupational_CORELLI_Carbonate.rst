@@ -1,178 +1,142 @@
-Carbonate Disorder with Ba3Co2O6(CO3)0.7 Data
-=============================================
+Carbonate Disorder in Ba3Co2O6(CO3)0.7
+======================================
 
-This tutorial refines the arrangement of carbonate groups in
+This tutorial refines the correlations of the carbonate groups in
 :math:`\mathrm{Ba_3Co_2O_6(CO_3)_{0.7}}`, measured on CORELLI at 50 K.
-The partially occupied carbonate sites order over short distances, giving
-sheets of diffuse scattering at constant :math:`l`. The refinement swaps carbonates and vacancies on an
-:math:`8\times8\times20` supercell and arranges their displacements, with
-the displacement distribution held at the ADPs. The same refinement
-without the interface is ``examples/co3.py``.
+The channels between the CoO\ :sub:`6` chains hold partially occupied
+carbonate groups (C1 with three O7, and two mirror-related C2 with three
+O8). Their diffuse scattering lies on sharp sheets at :math:`l \approx
+n \pm 0.2`. The model refines the occupancy correlations of the groups,
+each a rigid unit, to 30 Å in the plane and 10 cells along
+:math:`c`. It also refines their size effect along :math:`c` to 30 Å.
+The same refinement without the interface is ``examples/co3_figure.py``.
 
 Files (under ``Ba3Co2O6_CO3_0p7_50K``):
 
-- ``Ba3Co2O6(CO3)0.6.cif``: average structure
-- ``..._data.nxs``: counts, symmetrized in :math:`6/mmm`
-- ``..._norm.nxs``: the matching normalization
+- ``Ba3Co2O6(CO3)0.7.cif``: average structure, :math:`P\bar{6}`
+- ``..._6_mmm_data.nxs``: counts, symmetrized in :math:`6/mmm`
+- ``..._6_mmm_norm.nxs``: the matching normalization
 
 Step 1: Load the average structure
 ----------------------------------
 
-In the **Structure** application, on the **Average Structure** tab:
-
-- Click **Load CIF** and choose ``Ba3Co2O6(CO3)0.6.cif``.
-- Replace the lattice with that of the data, :math:`a=b=9.67894` Å,
-  :math:`c=9.59882` Å, :math:`\gamma=120^\circ`, so that the
-  commensurate points fall on the data's grid (the lattice of a loaded
-  volume is reported in the **Data** application).
-- Check **C1** and **C2** in the **Use** column: their sites are the
-  disordered ones.
-- Scale the carbonate occupancies to the measured composition, 0.7
-  instead of 0.6: C1 and O7 to 0.91, C2 and O8 to 0.9333.
+In the **Structure** application, click **Load CIF** and choose
+``Ba3Co2O6(CO3)0.7.cif``. On the **Lattice Parameters** tab, enter the
+cell of the data, :math:`a = 9.67894` Å and :math:`c = 9.59882` Å.
+In the **Average Structure** table, set the occupancy of C1, C2, O7 and
+O8 to 0.817, the carbonate occupancy of the paper's fit.
 
 .. figure:: Carbonate_structure_cif.png
    :align: center
 
-   The average structure with the data lattice and scaled carbonate
-   occupancies.
+   The average structure with the carbonate occupancies.
 
-Step 2: Build the supercell
----------------------------
+Step 2: Build the pair model
+----------------------------
 
-On the **Supercell** tab:
+On the **Pair Model** tab:
 
-- Enter the rigid groups ``C1: O7; C2: O8``: each oxygen moves with its
-  carbon, so a carbonate is present or absent as a whole.
-- Set :math:`N_1=N_2=8`, :math:`N_3=20` (a finer grid along
-  :math:`c^\ast`, across the sheets) and the seed to 1.
-- Keep **Initial Displacements from ADPs** checked: each atom starts with
-  a random displacement drawn from its ADP.
-- Click **Build Supercell**.
+- Check C1, C2, O7 and O8, and the **Occupancy** and **Size Effect**
+  channels.
+- Set **Displacements** to **Along axis [x, y, z]** ``0 0 1``: the size
+  effect is a shift of the groups along the channel.
+- Set the **Size-effect range** to 30 Å.
+- Check **Per axis** and set the **Pair range** to 30, 30 and 95.18 Å
+  (10 cells along :math:`c`). The sheets are sharp along :math:`l`, so
+  the correlations reach far along the channels.
+- Keep the **Cluster distance** at 1.5 Å. It groups each C with its
+  three O into a rigid unit. The covariances within a unit are fixed by
+  the average structure and set the absolute scale.
+- Click **Build Model** (7,485 coefficients, 521 free after the symmetry
+  and rigid-unit constraints).
 
-.. figure:: Carbonate_structure_supercell.png
+.. figure:: Carbonate_structure_model.png
    :align: center
 
-   The :math:`8\times8\times20` supercell and the occupants of the
-   carbonate sites.
+   Carbonate occupancy and size-effect channels.
 
-Step 3: Load the data
----------------------
+Step 3: Load the data and the twin domains
+------------------------------------------
 
-In the **Data** application, on the **Load & Sample** tab:
+In the **Data** application, set **Data** and **Normalization** to the
+two volumes and click **Load NXS**.
 
-- Set **Data** to the ``_data.nxs`` file and **Normalization** to the
-  ``_norm.nxs`` file. The data are then treated as counts: the bins
-  combined at a commensurate point are summed before normalizing, which
-  keeps bins with zero counts.
-- Click **Load NXS**. The axes are :math:`[H,H,0]`, :math:`[-K,K,0]`, and
-  :math:`[0,0,L]`.
+The data were symmetrized to :math:`6/mmm`, but the structure is
+:math:`P\bar{6}`. On the **Symmetry & Twins** tab, add the mirror the
+structure lacks as a second domain, ``y, x, z``, with fraction 0.5 each.
+The model is then averaged over both domains. With equal fractions every
+operator of :math:`6/mmm` stays valid, so the 24 operators merge the
+equivalent bins.
+
+.. figure:: Carbonate_data_twins.png
+   :align: center
+
+   Two equal domains related by the mirror the structure lacks.
 
 .. figure:: Carbonate_data_load.png
    :align: center
 
-   The normalized volume loaded.
+   The volume loaded.
 
-Step 4: Sample at the commensurate points
------------------------------------------
+Step 4: Sample
+--------------
 
-- Limit :math:`|Q|` to 2.5 - 10 Å\ :sup:`-1`.
-- Set the **Bragg radius** to 0.15, 0.15, and 0.3 r.l.u. (wider along
-  :math:`l`), uncheck **Mask Allowed Reflections Only** so that every
-  integer point is masked, and check **Mask Powder Rings** to remove rings from the sample
-  environment or polycrystalline contamination, found as shells of
-  :math:`|Q|` whose median stands out from the radial profile.
-- Set the **Relative error floor** to 0.03 and click **Sample**.
-- On the **Slice** tab, **Axis 1/3** shows the :math:`(hhl)` plane, in
-  which the diffuse sheets at :math:`|l|\approx0.8`, 2.85, and 4.9 are
-  lines.
+On the **Load & Sample** tab:
+
+- **Bragg radius** 0.2 Å\ :sup:`-1` with **Tukey fences** 1.5 on the
+  **Data**. Only the outliers within each Bragg sphere are masked, so
+  the sharp diffuse spots next to the peaks are kept.
+- **Powder rings**: the aluminium rings are found and masked.
+- **Merge**: one per orbit (symmetrized data); **Held out** 0.5.
+
+Click **Sample**: 460,868 independent observations. The plane at
+:math:`l = 2.8` crosses one of the diffuse sheets.
 
 .. figure:: Carbonate_data_sample.png
    :align: center
 
-   Sampled points (left) and the :math:`(hhl)` plane (right).
+   Observations and masks at :math:`l = 2.8`.
 
-Step 5: Set up the refinement
------------------------------
-
-In the **Refinement** application, on the **Setup** tab:
-
-- Under **Scattering**, keep **Nuclear** only, with no offset.
-- Under **Moves**, give **Swap** and **Exchange** weight 1 and the rest
-  0. Swaps move carbonates between sites; exchanges swap the displacements
-  of two atoms of the same site. Neither changes the set of displacements
-  on a site, which stays at its ADP. Check every site as displacive, with
-  an **ADP penalty** of 10.
-- Under **Model**, use a **Radial** background with knots every
-  0.5 Å\ :sup:`-1`, and **Symmetrize** over ``k,h,l``: the data were
-  symmetrized in :math:`6/mmm`, which has a mirror the model's Laue class
-  lacks, so the model is averaged over it too. Set the seed to 2.
-- Under **Validation**, choose **Planes** strata along :math:`l` at
-  ``0.8, 2.85, 4.9`` with a half width of 0.1, hold out 50,000 points of
-  each set (on and off the sheets), and set the **Pool off:on ratio** to
-  3, so that a quarter of the training pool lies on the sheets.
-- Click **Initialize Refinement**.
-
-.. figure:: Carbonate_refinement_setup.png
-   :align: center
-
-   The refinement set up for carbonate swaps and displacement exchanges.
-
-Step 6: Anneal
+Step 5: Refine
 --------------
 
-On the **Anneal** tab:
+In the **Refinement** application, use the **Radial** background with
+knots every 0.25 Å\ :sup:`-1` and click **Refine Correlations**. The
+held-out :math:`\chi^2/N` is 8.72, and the training value is 7.72. They
+differ slightly from the paper's 8.81 and 7.66 because the masks differ
+a little: the paper has 459,648 observations. The calculated sheet
+reproduces the clusters of spots of the :math:`\sqrt3\times\sqrt3`
+superlattice.
 
-- Set 60 rounds of 4 sweeps, a cooling factor of 0.92, and a starting
-  **Temperature** of 0.01.
-- Use minibatches of 100,000 points redrawn every 2 sweeps, and a
-  **Scale floor** of 0.25, which keeps the scale from collapsing during a
-  round.
-- Click **Run**. The held-out score is followed separately on and off
-  the sheets.
-
-.. figure:: Carbonate_refinement_anneal.png
+.. figure:: Carbonate_refinement_fit.png
    :align: center
 
-   Annealing progress, with held-out sets on and off the sheets.
+   Observed, calculated and residual intensity at :math:`l = 2.8`.
 
-Step 7: Occupancy and displacement correlations
------------------------------------------------
+Step 6: Correlations
+--------------------
 
-In the **Correlations** application:
+The **Channel** selector switches between the carbonate occupancy
+correlations, shown as correlation coefficients, and the size effect.
+The **Slice** tab at :math:`(1,-1,0)\cdot[x,y,z] = 0` cuts along the
+channels, where the correlations extend furthest.
 
-- Choose **Occupancy** and click **Compute**. Positive correlations mean
-  two sites that are both occupied or both empty; negative, one of each.
-
-.. figure:: Carbonate_correlations_compute.png
+.. figure:: Carbonate_correlations_slice.png
    :align: center
 
-   Carbonate occupancy correlations in three dimensions.
+   Occupancy correlation coefficients in the :math:`(1\bar{1}0)` plane.
 
-- The **Shells** tab plots them against distance.
-
-.. figure:: Carbonate_correlations_occupancy.png
+.. figure:: Carbonate_correlations_shells.png
    :align: center
 
    Occupancy correlations against distance.
 
-- Choose **Displacement** and compute again for the displacement-pair
-  correlations.
+Step 7: Recalculate
+-------------------
 
-.. figure:: Carbonate_correlations_displacement.png
-   :align: center
-
-   Displacement correlations against distance.
-
-Step 8: Recalculate the diffuse scattering
-------------------------------------------
-
-In the **Recalculation** application:
-
-- Choose **Occupancy**, the :math:`(hhl)` plane (**Axis 1/3**, slice 0),
-  and the same :math:`|Q|` range, 2.5 - 10 Å\ :sup:`-1`, then click
-  **Recalculate**.
+In the **Recalculation** application, recalculate **Axis 1/2** at 2.8.
 
 .. figure:: Carbonate_recalculation.png
    :align: center
 
-   Data (left) and recalculated (right) :math:`(hhl)` plane.
+   Data and model at :math:`l = 2.8`.

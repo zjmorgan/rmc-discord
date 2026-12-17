@@ -718,3 +718,186 @@ def test_background_normalization(tmp_path):
     assert np.allclose((3 * v).signal, 3) and np.allclose((v * 3).variance, 36)
     with pytest.raises(ValueError):
         model.load(files["data"], files["norm"], same["bkg"], scale=-1)
+
+
+def test_poisson_fit_with_percentile_background(window):
+    """Counts recovered from a maximum-likelihood volume; Poisson fit with a fixed percentile background."""
+    from rmc_discord.data.volume import Volume
+
+    w = window
+    model = w.session.model
+    assert model is not None, "runs after the structure test"
+    rng = np.random.default_rng(1)
+    gaussian, _ = synthetic_volume(model, rng)
+    mu = np.maximum(gaussian.signal, 0) + 0.1 * np.abs(gaussian.signal).mean()
+    E = 2e3 / mu.mean() * rng.uniform(0.8, 1.2, mu.shape)
+    N = rng.poisson(E * mu).astype(float)
+    counted = Volume(N / E, np.maximum(N, 1) / E**2, gaussian.edges, gaussian.W)
+    dm, dv, rv, rm = w.data.model, w.data_view, w.refinement_view, w.refinement.model
+
+    # errors that are not Poisson: no counts, and a Poisson fit is refused
+    dm.set_loaded(dict(data=gaussian, norm=None, subtract=None, display=gaussian, files={}))
+    obs, summary = dm.sample(*dv.get_sampling(), *w.data.symmetry_and_twins())
+    assert summary["counts"] is None and not obs.poisson
+    w.data.sample_complete((obs, summary))
+    assert "Gaussian fits only" in dv.sample_info.text() and w.session.counts is None
+    rv.likelihood_combo.setCurrentIndex(1)
+    with pytest.raises(ValueError, match="counts and exposure"):
+        rm.fit(rv.get_settings())
+
+    dm.set_loaded(dict(data=counted, norm=None, subtract=None, display=counted, files={}))
+    obs, summary = dm.sample(*dv.get_sampling(), *w.data.symmetry_and_twins())
+    assert summary["counts"].startswith("recovered") and obs.poisson
+    w.data.sample_complete((obs, summary))
+    assert "Poisson fits are available" in dv.sample_info.text() and w.session.counts is not None
+
+    rv.fixed_combo.setCurrentIndex(1)
+    assert rv.percentile_line.isVisibleTo(rv) and rv.shell_line.isVisibleTo(rv)
+    rv.percentile_line.setText("10")
+    rv.shell_line.setText("0.2")
+    st = rv.get_settings()
+    assert st.likelihood == "poisson" and st.percentile == 10 and st.shell_width == 0.2
+    n = rv.record_table.rowCount()
+    out = rm.fit(st)
+    w.refinement.fit_complete(out)
+    fit = w.session.fit
+    assert fit.likelihood == "poisson" and fit.stats["converged"] and fit.refinement.background[-1] == 1.0
+    assert 0.7 < fit.chi2_test < 1.4
+    assert rv.record_table.rowCount() == n + 1 and rv.record_table.item(n, 2).text() == "Poisson, p10 bkg"
+    assert "Poisson:" in rv.fit_info.text()
+    background = w.session.model_volume("background")  # the fixed background is part of every prediction
+    assert background.shape == counted.shape and np.nanmin(background) > 0
+    rv.set_settings(st)
+    assert rv.get_settings() == st
+    rv.likelihood_combo.setCurrentIndex(0)
+    rv.fixed_combo.setCurrentIndex(0)
+    assert not rv.percentile_line.isVisibleTo(rv) and rv.get_settings().percentile is None
+
+
+def test_poisson_fit_with_measured_background(window):
+    """data, norm, bkg and bkg_norm counts: the background is profiled bin by bin in a Poisson fit."""
+    from rmc_discord.data.volume import Volume
+
+    w = window
+    model = w.session.model
+    assert model is not None, "runs after the structure test"
+    rng = np.random.default_rng(2)
+    gaussian, _ = synthetic_volume(model, rng)
+    mu = np.maximum(gaussian.signal, 0) + 0.1 * np.abs(gaussian.signal).mean()
+    beta = 0.5 * mu.mean() * np.ones_like(mu)
+    t = 0.9
+    E = 500 / mu.mean() * rng.uniform(0.8, 1.2, mu.shape)
+    Eb = 1.0 * E
+    N = rng.poisson(E * (mu + t * beta)).astype(float)
+    Nb = rng.poisson(Eb * beta).astype(float)
+
+    def vol(signal, variance):
+        return Volume(signal, variance, gaussian.edges, gaussian.W)
+
+    data, norm, bkg, bkg_norm = vol(N, N), vol(E, 0 * E), vol(Nb, Nb), vol(Eb, 0 * Eb)
+    dm, dv, rv, rm = w.data.model, w.data_view, w.refinement_view, w.refinement.model
+    display = data / norm - t * (bkg / bkg_norm)
+    dm.set_loaded(dict(data=data, norm=norm, subtract=bkg, subtract_norm=bkg_norm, mode="own norm", scale=t,
+                       display=display, files={}))
+    counts = dm.counts()
+    assert counts["Nb"] is bkg.signal and counts["Eb"] is bkg_norm.signal and counts["scale"] == t
+    for mode, Eb_expected in (("before", norm.signal), ("after", None)):  # background on the data's normalization
+        dm.mode = mode
+        c = dm.counts()
+        assert (c is None) if Eb_expected is None else (c["Eb"] is Eb_expected)
+    dm.mode = "own norm"
+
+    obs, summary = dm.sample(*dv.get_sampling(), *w.data.symmetry_and_twins())
+    assert obs.poisson and obs.measured_background and obs.background_scale == t
+    w.data.sample_complete((obs, summary))
+    assert "measured background profiled" in dv.sample_info.text()
+    rv.likelihood_combo.setCurrentIndex(1)
+    rv.fixed_combo.setCurrentIndex(0)
+    st = rv.get_settings()
+    n = rv.record_table.rowCount()
+    out = rm.fit(st)
+    w.refinement.fit_complete(out)
+    fit = w.session.fit
+    assert fit.likelihood == "poisson" and fit.stats["converged"] and 0.7 < fit.chi2_test < 1.4
+    assert rv.record_table.item(n, 2).text() == "Poisson, bkg profiled"
+    rv.likelihood_combo.setCurrentIndex(0)
+
+
+def test_new_sampling_and_model_fields(window):
+    """Strong-peak mask, |h| limit, rods and fences of the Data tab; stacking and options of the Pair Model tab;
+    participation units and smoothness of the Refinement tab."""
+    dv, sv, rv = window.data_view, window.structure_view, window.refinement_view
+    dv.strong_line.setText("")
+    assert dv.get_strong() is None
+    dv.strong_line.setText("0.05")
+    dv.strong_radius_line.setText("0.5")
+    assert dv.get_strong() == (0.05, 0.5)
+    dv.strong_line.setText("")
+    dv.h_max_line.setText("")
+    assert dv.get_h_max() is None
+    dv.h_max_line.setText("15")
+    assert dv.get_h_max() == 15.0
+    dv.h_max_line.setText("")
+    dv.rods_line.setText("h+k=2n, k≠3n")
+    dv.rod_axis_combo.setCurrentText("l")
+    axis, conditions, widths = dv.get_rods()
+    assert axis == 2 and conditions == [((1, 1, 0), 2, True), ((0, 1, 0), 3, False)] and len(widths) == 2
+    dv.rods_line.setText("h+q=2n")
+    with pytest.raises(ValueError):
+        dv.get_rods()
+    dv.rods_line.setText("")
+    dv.fence_line.setText("1.5")
+    dv.fence_combo.setCurrentIndex(2)
+    dv.fence_radius_line.setText("0.25")
+    assert dv.get_fences() == (1.5, "background", 0.25)
+    dv.fence_line.setText("")
+    assert dv.get_fences() is None
+
+    sv.stacking_box.setChecked(True)
+    sv.layers_spin.setValue(3)
+    sv.layer_z_line.setText("1/3")
+    sv.delta_spin.setValue(4)
+    sv.xi_spin.setValue(21.0)
+    options = sv.get_model_options()
+    assert options["stacking"] == dict(n_layers=3, z0=pytest.approx(1 / 3), delta_max=4, xi=21.0)
+    sv.layer_z_line.setText("one third")
+    with pytest.raises(ValueError, match="fraction"):
+        sv.get_model_options()
+    sv.layer_z_line.setText("0")
+    sv.stacking_box.setChecked(False)
+    assert "stacking" not in sv.get_model_options()
+
+    rv.units_line.setText("lines: Tb2 Sn1; Sn2")
+    assert rv.get_units() == {"lines": ["Tb2", "Sn1"], "Sn2": ["Sn2"]}
+    st = rv.get_settings()
+    assert st.units == {"lines": ["Tb2", "Sn1"], "Sn2": ["Sn2"]}
+    rv.units_line.setText("a: X; a: Y")  # duplicate names
+    assert rv.get_units() is False and rv.get_settings() is None
+    rv.units_line.setText("")
+    assert rv.get_units() is None and rv.get_settings().units is None
+    rv.smooth_line.setText("0.5")
+    rv.smooth_combo.setCurrentText("z only")
+    st = rv.get_settings()
+    assert st.smooth == 0.5 and st.smooth_axes == (0.0, 0.0, 1.0)
+    rv.set_settings(st)
+    assert rv.smooth_combo.currentText() == "z only"
+    rv.smooth_line.setText("0")
+    rv.smooth_combo.setCurrentText("x, y, z")
+
+
+def test_participation_scan_in_the_refinement(window):
+    """The refinement model passes the units to the fit and records the scan, best first."""
+    s = window.session
+    if s.model is None or s.sample is None:
+        pytest.skip("runs after test_refinement_workflow")
+    li, lj = s.model.column_labels()
+    labels = sorted({l for l in np.concatenate([li, lj]) if l is not None})
+    rv, rm = window.refinement_view, window.refinement.model
+    st = rv.get_settings()
+    st.likelihood, st.percentile, st.smooth, st.units = "gaussian", None, 0.0, {"all": labels}
+    fit, tables, record = rm.fit(st)
+    assert [m["units"] for m in fit.scan] in ([("all",), ()], [(), ("all",)])
+    assert record["scan"] is fit.scan and "(" in record["channels"]
+    from rmc_discord.gui.presenters.refinement import RefinementPresenter
+
+    assert "Participation scan" in RefinementPresenter._scan_note(fit.scan)

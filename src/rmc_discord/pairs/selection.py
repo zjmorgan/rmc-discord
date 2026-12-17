@@ -161,7 +161,7 @@ def _nearest_allowed(r, structure):
     return candidates[np.arange(len(r)), k], dist[np.arange(len(r)), k]
 
 
-def bragg_mask(h, structure, radius, extra=(), domains=None):
+def bragg_mask(h, structure, radius, extra=(), domains=None, values=None, outlier=None):
     """
     Positions within ``radius`` (inverse Angstrom) of allowed Bragg peaks.
 
@@ -179,6 +179,19 @@ def bragg_mask(h, structure, radius, extra=(), domains=None):
     structure : Structure
     radius : float
         Exclusion radius in inverse Angstrom.
+    values : ndarray, (m,), optional
+        Intensities at ``h``, for ``outlier``.
+    outlier : float, optional
+        Tukey's fences, as the original rmc-discord punch: within the
+        sphere of each peak, mask only the positions whose value lies
+        outside :math:`[Q_1 - f\\,\\mathrm{IQR}, Q_3 + f\\,\\mathrm{IQR}]`
+        (``f = outlier``, conventionally 1.5), the quartiles taken over the
+        peak's whole cell (all positions nearer to it than to any other
+        allowed peak), where the diffuse scattering dominates; quartiles of
+        the sphere alone would be dominated by a strong peak and pass its
+        wings. Diffuse scattering near a peak is kept. Cells with fewer than
+        four finite values are masked whole within the sphere. Default: the
+        whole sphere.
 
     Returns
     -------
@@ -202,8 +215,37 @@ def bragg_mask(h, structure, radius, extra=(), domains=None):
         G = np.array(np.meshgrid(*[np.arange(a, b + 1) for a, b in zip(lo, hi)], indexing="ij")).reshape(3, -1).T
         peaks.append(G[is_allowed(G, structure)] @ np.linalg.inv(R))
     G = np.unique(np.round(np.concatenate(peaks), 8), axis=0)
-    dist, _ = cKDTree(structure.Q(G)).query(structure.Q(h), distance_upper_bound=radius, workers=-1)
-    return dist < radius
+    tree = cKDTree(structure.Q(G))
+    if outlier is None:
+        dist, _ = tree.query(structure.Q(h), distance_upper_bound=radius, workers=-1)
+        return dist < radius
+    if values is None:
+        raise ValueError("outlier fences need the values")
+    dist, peak = tree.query(structure.Q(h), workers=-1)  # cell of the nearest peak
+    near = dist < radius
+    cells = np.isin(peak, np.unique(peak[near]))
+    return near & _tukey_outliers(peak, cells, np.asarray(values, float).ravel(), outlier)
+
+
+def _tukey_outliers(group, member, y, factor):
+    """Members outside the Tukey fences of their group (whole group if fewer than four finite values)."""
+
+    out = np.zeros(len(y), bool)
+    idx = np.flatnonzero(member)
+    if not len(idx):
+        return out
+    order = idx[np.argsort(group[idx], kind="stable")]
+    splits = np.flatnonzero(np.diff(group[order])) + 1
+    for members in np.split(order, splits):
+        v = y[members]
+        fin = np.isfinite(v)
+        if fin.sum() < 4:
+            out[members] = True  # restricted to the sphere by the caller
+            continue
+        q1, q3 = np.percentile(v[fin], [25, 75])
+        iqr = q3 - q1
+        out[members] = ~fin | (v < q1 - factor * iqr) | (v > q3 + factor * iqr)
+    return out
 
 
 def _star(vectors, structure):

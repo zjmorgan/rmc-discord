@@ -22,6 +22,10 @@ class Session(QObject):
         Reduced data volume.
     sample : rmc_discord.pairs.sampling.Observations or None
         Observations taken from the volume (after masks and merging).
+    counts : dict or None
+        Counts and exposure of every bin of the volume (``N``, ``E``, and
+        ``Nb``, ``Eb``, ``scale`` of a measured background), when known
+        (:meth:`~rmc_discord.gui.models.data.DataModel.counts`).
     fit : rmc_discord.pairs.workflow.FitResult or None
         Latest refinement.
     correlations : dict of str to Correlations
@@ -46,6 +50,7 @@ class Session(QObject):
         self.model = None
         self.volume = None
         self.sample = None
+        self.counts = None
         self.fit = None
         self.correlations = {}
         self._volumes = {}
@@ -92,10 +97,11 @@ class Session(QObject):
         self.fit_changed.emit()
         self.correlations_changed.emit()
 
-    def set_sample(self, volume, sample):
+    def set_sample(self, volume, sample, counts=None):
         self._volumes = {}
         self.volume = volume
         self.sample = sample
+        self.counts = counts
         self.fit = None
         self.sample_changed.emit()
         self.fit_changed.emit()

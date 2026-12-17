@@ -136,6 +136,172 @@ def accumulate(design, h, y, sigma, background=None, split=None, tile=20000, tra
     return train, test
 
 
+def poisson_deviance(counts, expected):
+    r"""Poisson deviance :math:`2\sum [N \ln(N/\lambda) - (N - \lambda)]` (per row)."""
+
+    N, lam = np.asarray(counts, float), np.asarray(expected, float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log = np.where(N > 0, N * np.log(N / lam), 0.0)
+    return 2 * (log - (N - lam))
+
+
+def profile_background(mu, counts, exposure, background_counts, background_exposure, scale=1.0):
+    r"""
+    Background rate maximizing the likelihood of a bin with a measured background.
+
+    The sample counts are :math:`N \sim \mathrm{Poisson}(E(\mu + t\beta))`
+    and the background counts :math:`N_b \sim \mathrm{Poisson}(E_b \beta)`
+    with an unknown rate :math:`\beta \ge 0` per bin and the background
+    scale :math:`t`. For given :math:`\mu \ge 0`, :math:`\partial \ell /
+    \partial \beta = 0` is the quadratic
+
+    .. math::
+
+        (Et + E_b)\,t\,\beta^2 - [(N + N_b)t - (Et + E_b)\mu]\,\beta
+        - N_b \mu = 0,
+
+    whose non-negative root is returned (the profile likelihood of
+    Cash's W statistic, with the scale).
+
+    Returns
+    -------
+    beta : ndarray
+    """
+
+    mu, N, E = np.asarray(mu, float), np.asarray(counts, float), np.asarray(exposure, float)
+    Nb, Eb = np.asarray(background_counts, float), np.asarray(background_exposure, float)
+    t = float(scale)
+    a = (E * t + Eb) * t
+    b = (N + Nb) * t - (E * t + Eb) * mu
+    c = Nb * mu
+    disc = np.sqrt(b * b + 4 * a * c)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        beta = np.where(b >= 0, (b + disc) / (2 * a), 2 * c / (disc - b))
+    return np.where(np.isfinite(beta), np.maximum(beta, 0.0), 0.0)
+
+
+def accumulate_poisson(design, h, counts, exposure, q=None, background=None, offset=None, split=None,
+                       tile=20000, floor=0.1, background_counts=None, background_exposure=None,
+                       background_scale=1.0):
+    r"""
+    Normal equations of one Fisher-scoring step for Poisson counts.
+
+    The counts are :math:`N_i \sim \mathrm{Poisson}(E_i \mu_i)` with
+    exposure :math:`E_i` and model intensity :math:`\mu_i = \mathbf{x}_i
+    \cdot \mathbf{q} + b_i`, linear in the column coefficients
+    :math:`\mathbf{q}` of ``[A | B]`` plus a fixed ``offset`` :math:`b`.
+    For an identity link the scoring step is weighted least squares of
+    :math:`y_i - b_i` (:math:`y = N/E`) on :math:`\mathbf{x}_i` with
+    weights :math:`E_i/\mu_i` evaluated at the current :math:`\mathbf{q}`,
+    so these equations go to :func:`refine_normal` unchanged; at
+    convergence their inverse is the inverse Fisher information (the
+    covariance of the maximum-likelihood estimate).
+
+    Parameters
+    ----------
+    design, h, background, split, tile
+        As for :func:`accumulate`.
+    counts, exposure : ndarray, (m,)
+        :math:`N` and :math:`E`.
+    q : ndarray, optional
+        Current column coefficients (``[A | B]`` order). ``None`` starts
+        from the observed counts, :math:`\mu = \max(N, 1)/E` (the
+        weights of a Gaussian fit).
+    offset : ndarray, (m,), optional
+        Fixed background :math:`b` per row, on the scale of :math:`y`.
+    floor : float, optional
+        Expected counts :math:`E\mu` below this are raised to it in the
+        weights and the statistics (a model at or below zero where counts
+        were measured would have infinite deviance).
+    background_counts, background_exposure : ndarray, (m,), optional
+        Counts :math:`N_b` and exposure :math:`E_b` of a measured
+        background, which contributes :math:`t\beta` (``background_scale``
+        :math:`t`) to the sample's rate. Its rate :math:`\beta` is profiled
+        out bin by bin (:func:`profile_background`): the scoring step uses
+        the information of :math:`\mu` with :math:`\beta` eliminated,
+        :math:`w = 1/(m/E + t^2\beta/E_b)`, :math:`m = \mu + t\beta`, and
+        the working response :math:`\mu + (N/m - E)/w`. A background
+        measured much longer than the sample (:math:`E_b \gg E`) gives the
+        plug-in fit (:math:`\beta = N_b/E_b` as a fixed offset); one
+        measured as long carries its own counting noise into the weights.
+        The first pass (``q`` None) is the Gaussian fit of the subtracted
+        data, :math:`y = N/E - tN_b/E_b` with
+        :math:`\sigma^2 = \max(N,1)/E^2 + t^2\max(N_b,1)/E_b^2`.
+
+    Returns
+    -------
+    train, test : NormalEquations
+        ``test`` is None without ``split``.
+    stats : dict
+        For ``q`` (absent when ``q`` is None): ``deviance`` and
+        ``pearson`` (:math:`\sum (N - E\mu)^2/E\mu`; with a measured
+        background :math:`\sum w\,(N/E - tN_b/E_b - \mu)^2`) of the
+        training and held-out rows (``*_test``), and ``floored`` rows. With
+        a background the deviance includes its counts.
+
+    """
+
+    counts, exposure = np.asarray(counts, float), np.asarray(exposure, float)
+    measured = background_counts is not None and float(background_scale) != 0
+    if measured:
+        background_counts = np.asarray(background_counts, float)
+        background_exposure = np.asarray(background_exposure, float)
+    t = float(background_scale)
+    train = test = None
+    stats = dict(deviance=0.0, pearson=0.0, deviance_test=0.0, pearson_test=0.0, floored=0)
+    for start in range(0, len(h), tile):
+        sl = slice(start, start + tile)
+        A = design(h[sl])
+        B = background(h[sl]) if background is not None else None
+        if train is None:
+            nb = 0 if B is None else B.shape[1]
+            train = NormalEquations(A.shape[1], nb)
+            test = NormalEquations(A.shape[1], nb) if split is not None else None
+        N, E = counts[sl], exposure[sl]
+        b = np.zeros(len(N)) if offset is None else np.asarray(offset[sl], float)
+        if measured:
+            Nb, Eb = background_counts[sl], background_exposure[sl]
+        if q is None:
+            mu = np.maximum(N, 1) / E
+            sigma = np.sqrt(mu / E)
+            y = N / E - b
+            if measured:
+                sigma = np.sqrt(mu / E + t * t * np.maximum(Nb, 1) / Eb**2)
+                y = y - t * Nb / Eb
+        else:
+            X = A if B is None or train.n_background == 0 else np.hstack([A, B])
+            mu = X @ q + b
+            low = E * mu < floor
+            stats["floored"] += int(low.sum())
+            mu = np.where(low, floor / E, mu)
+            if measured:
+                beta = profile_background(mu, N, E, Nb, Eb, t)
+                m = mu + t * beta
+                w = E * Eb / (E * t * t * beta + Eb * m)
+                sigma = 1 / np.sqrt(w)
+                y = mu + (N / m - E) / w - b  # working response
+            else:
+                sigma = np.sqrt(mu / E)
+                y = N / E - b
+        held = np.zeros(len(A), bool) if split is None else np.asarray(split[sl])
+        if q is not None:
+            if measured:
+                dev = poisson_deviance(N, E * m) + poisson_deviance(Nb, Eb * beta)
+                pear = w * (N / E - t * Nb / Eb - mu) ** 2
+            else:
+                lam = E * mu
+                dev, pear = poisson_deviance(N, lam), (N - lam) ** 2 / lam
+            stats["deviance"] += float(dev[~held].sum())
+            stats["pearson"] += float(pear[~held].sum())
+            stats["deviance_test"] += float(dev[held].sum())
+            stats["pearson_test"] += float(pear[held].sum())
+        if np.any(~held):
+            train.add(A[~held], y[~held], sigma[~held], None if B is None else B[~held])
+        if np.any(held):
+            test.add(A[held], y[held], sigma[held], None if B is None else B[held])
+    return train, test, (stats if q is not None else None)
+
+
 def _transform(neq, parameterization):
     """Map parameters ``p = (s?, u, beta)`` to columns: ``q = M p``."""
 
@@ -178,7 +344,7 @@ def _identity(neq, parameterization):
 
 
 def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10, relative=False,
-                  projected=False, scale=None):
+                  projected=False, scale=None, normalized=False):
     r"""
     Refine from normal equations, as :func:`~rmc_discord.pairs.refine.refine`.
 
@@ -208,6 +374,13 @@ def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10
         them it is poorly determined and may even refine negative, which
         flips the sign of every refined coefficient. A scale from another
         source (Bragg peaks, a fit with a stiffer background) avoids that.
+    normalized : bool, optional
+        Apply the cutoff to the Gram matrix of unit-norm columns, so that
+        ``rcond`` is a relative singular value whatever the column scales:
+        combinations the data barely determine (e.g. coefficients that
+        twinning makes nearly indistinguishable) are left at the minimum
+        norm instead of being refined from noise. The number kept is
+        ``Refinement.rank``.
 
     Returns
     -------
@@ -234,11 +407,17 @@ def refine_normal(neq, fixed=None, parameterization=None, ridge=0.0, rcond=1e-10
     if held:  # p = (s, rest) with s fixed: G_rr rest = g_r - G_r0 s
         g = g[1:] - G[1:, 0] * scale
         G = G[1:, 1:]
+    if normalized:  # Jacobi scaling: G = D Gn D, unit diagonal
+        dg = np.sqrt(np.clip(np.diag(G), 0, None))
+        dg[dg == 0] = 1.0
+        G, g = G / np.outer(dg, dg), g / dg
     lam, V = np.linalg.eigh(G)
     lam_max = max(lam.max(), 0.0)
     keep = lam > (max(rcond, 1e-7) ** 2) * lam_max
     p = V[:, keep] @ ((V[:, keep].T @ g) / lam[keep])
     cov = (V[:, keep] / lam[keep]) @ V[:, keep].T
+    if normalized:
+        p, cov = p / dg, cov / np.outer(dg, dg)
     if held:
         p = np.concatenate([[scale], p])
         cov = np.pad(cov, ((1, 0), (1, 0)))

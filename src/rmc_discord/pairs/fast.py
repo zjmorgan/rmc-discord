@@ -216,6 +216,11 @@ def forward(model, result, volume=None, h=None, widths=None, projection=None, ch
         if channels is not None and block.name not in channels:
             continue
         c = result.refinement.c[start : start + block.n]
+        if block.kind == "stacking":  # rods of rigid layers: their own columns (twins included), in tiles
+            for k in range(0, len(h), 200_000):
+                t = h[k : k + 200_000]
+                out[k : k + 200_000] += s * (block.design(t, widths, projection, model.operators) @ c)
+            continue
         coef, weight, trig = _channel_terms(block, c)
         labels, groups, amp_site, dw_site = _groups(block, thermal)
         live = np.any(coef != 0, axis=1)

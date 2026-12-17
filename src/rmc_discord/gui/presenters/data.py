@@ -122,26 +122,41 @@ class DataPresenter(BasePresenter):
         try:
             params = self.view.get_sampling()
             symmetry, twins = self.symmetry_and_twins()
+            fences = self.view.get_fences()
+            rods = self.view.get_rods()
+            strong = self.view.get_strong()
+            h_max = self.view.get_h_max()
         except ValueError as error:  # unreadable excluded planes or twin domains
             return self.update_status(str(error))
         if params is None:
             return self.update_invalid()
         self.update_processing("Sampling.", 5)
-        self.run_task(self.model.sample, self.sample_complete, *params, symmetry, twins)
+        self.run_task(self.model.sample, self.sample_complete, *params, symmetry, twins, 0, fences, rods, strong,
+                      h_max)
 
     def sample_complete(self, result):
         sample, summary = result
         self.model.masked = summary["masked"]
-        self.model.session.set_sample(self.model.display, sample)
+        self.model.session.set_sample(self.model.display, sample, counts=summary.get("poisson"))
         self.view.set_sample_info(
             f"{summary['points']:,} observations ({summary['held']:,} held out) from {summary['bins']:,} measured "
             f"bins ({summary['bragg']:,} near Bragg peaks, {summary['rings']:,} on powder rings, "
-            f"{summary.get('planes', 0):,} on excluded planes, rest outside |Q| "
+            f"{summary.get('planes', 0):,} on excluded planes, "
+            + (f"{summary['rods']:,} on excluded rods, " if summary.get("rods") else "")
+            + (f"{summary['strong']:,} near the strongest peaks, " if summary.get("strong") else "")
+            + f"rest outside |Q| "
             f"or merged by {summary.get('symmetry') or 'the'} symmetry operators"
             + (f"; Bragg peaks of {summary['domains']} twin domains masked, fractions "
                + " + ".join(f"{f:.3g}" for f in summary["fractions"]) + " = 1"
                if summary.get("domains", 1) > 1 else "")
             + "). Check \"Show Masked Points\" on the Slice tab to see the masks."
+            + (f" Counts {summary['counts']} (median {summary['counts_info']['median']:.0f} per observation): "
+               "Poisson fits are available"
+               + (", with the measured background profiled bin by bin." if (summary.get("poisson") or {}).get("Nb")
+                  is not None else ".")
+               if summary.get("counts") else
+               " No counts and exposure (errors not equal to the counts, a background already normalized, or "
+               "estimated errors): Gaussian fits only.")
         )
         if self.view.get_view()[0] == "planes":  # show what was sampled (drawn by update_slice)
             self.view.show_combo.blockSignals(True)
