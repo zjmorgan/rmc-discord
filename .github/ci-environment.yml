@@ -1,0 +1,28 @@
+name: rmc-discord-ci
+channels:
+  - mantid
+  - conda-forge
+dependencies:
+  - python=3.11
+  - mantid
+  - numpy
+  - scipy
+  - numba
+  - h5py
+  - pycifrw
+  - matplotlib
+  - pyvista
+  - pyvistaqt
+  - qtpy
+  - pyside6
+  - qdarkstyle
+  - qtawesome
+  - finufft
+  - ipython
+  - cython
+  - setuptools>=77
+  - versioningit>=3
+  - pip
+  - pytest
+  - c-compiler
+  - cxx-compiler

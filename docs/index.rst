@@ -3,23 +3,32 @@ rmc-discord documentation
 
 *discord* (noun): a lack of harmony or agreement.
 
-rmc-discord is a reverse Monte Carlo (RMC) program for refining
-correlated disorder in single crystals against their diffuse scattering.
+rmc-discord refines pair correlations in single crystals directly against
+their diffuse scattering. The diffuse intensity is linear in the
+symmetry-reduced pair correlations, so they are fit by constrained least
+squares against the measured bins, with no supercell and no Monte Carlo.
 It provides:
 
 - A graphical user interface (GUI) for the whole workflow: average
-  structure, data, refinement, correlations, and recalculation
-- Occupational, displacive, and magnetic disorder, alone or combined
-- Refinement against neutron or X-ray volumes on a supercell's
-  commensurate points, with minibatches and held-out validation
-- Pair correlations and recalculated diffuse scattering
-- Step-by-step tutorials
+  structure, pair model, data, refinement, correlations, and recalculation
+- Occupancy covariances, size effect, displacement, magnetic (isotropic or
+  tensor), and rigid-layer stacking correlations, alone or combined
+- Refinement against neutron or X-ray volumes with exact bin averaging, a
+  smooth background, twin domains, and held-out validation
+- Participation scans that select which sites or units are correlated
+- Refined correlations with uncertainties, and recalculated diffuse
+  scattering
+- Step-by-step tutorials on real data
+
+The earlier reverse Monte Carlo engine is kept in the package
+(``rmc_discord.engine``) but is no longer used by the GUI.
 
 Core libraries and technologies:
 
 - Python 3
 - NumPy, SciPy, and Numba for scientific computation
 - Mantid for reading reduced neutron data
+- FINUFFT (optional) for fast recalculation
 - qtpy for the cross-platform GUI, styled as in NeuXtalViz
 - PyVista for 3D visualization
 - Matplotlib for plotting

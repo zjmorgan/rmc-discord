@@ -1,0 +1,45 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up conda environment
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          environment-file: .github/ci-environment.yml
+          activate-environment: rmc-discord-ci
+          miniforge-version: latest
+          auto-activate-base: false
+
+      - name: Install system libraries for Qt
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0
+
+      - name: Install rmc-discord
+        run: pip install --no-deps --no-build-isolation -e .
+
+      - name: Run tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QT_API: pyside6
+          MPLBACKEND: agg
+          OMP_NUM_THREADS: 2
+          NUMBA_NUM_THREADS: 2
+        run: python -m pytest -q tests

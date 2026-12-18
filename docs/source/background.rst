@@ -1,216 +1,279 @@
 Background
 ==========
 
-Reverse Monte Carlo refinement
-------------------------------
+Diffuse scattering and pair correlations
+----------------------------------------
 
-To calculate the diffuse scattering intensity from a disordered structure,
-a supercell is first generated from the average structure. Initially
-random disorder is then introduced through magnetic moments, site
-occupancies, and/or atomic displacements. The diffuse scattering intensity
-is calculated from the *deviations* from the *average* structure.
-
-.. figure:: reverse-monte-carlo.svg
-   :align: center
-   :width: 512px
-
-   Generating a supercell with disorder.
-
-The refinement follows the Metropolis algorithm. The cost is the reduced
-chi-square goodness of fit between the calculated and the measured diffuse
-scattering intensity
-
-.. math::
-
-   \chi^2_\nu=\frac{1}{\nu}\sum_{\boldsymbol{Q}}
-   \left[\frac{sI_{\text{calc}}(\boldsymbol{Q})+b(\boldsymbol{Q})
-   -I_{\text{expt}}(\boldsymbol{Q})}{\sigma_{\text{expt}}(\boldsymbol{Q})}\right]^2,
-
-where the scale :math:`s` and the background :math:`b` (a constant, or a
-piecewise linear function of :math:`|\boldsymbol{Q}|`) are fitted in
-closed form after every move. Refined displacements add a penalty that
-keeps each kind's displacement covariance at its ADP. A move that changes
-the cost by :math:`\Delta` is accepted with probability
-
-.. math::
-
-   \alpha=\min\left(1, e^{-\Delta/T}\right),
-
-so a worse move is still accepted at a rate set by the temperature
-:math:`T`. The temperature is lowered by a constant factor after each round
-of sweeps (one sweep is one move per atom). If no starting temperature is
-given, it is calibrated so that a median uphill move is accepted with
-probability one half; cost changes per move shrink as the supercell grows,
-so a fixed starting temperature would not carry over between supercells.
-
-Minibatches and held-out validation
------------------------------------
-
-The supercell's commensurate points in the measured volume can number in
-the millions. Each few sweeps, the refinement draws a new random minibatch
-from a training pool instead of using every point; this is faster and
-keeps the configuration from adapting to the noise of a fixed set of points.
-
-A fraction of the points is held out and never refined against. Every few
-rounds the current configuration is scored on the held-out points, by
-their reduced chi-square relative to that of the background alone (below 1
-is better than no model), and the configuration with the best held-out
-score is kept. Held-out sets can be stratified, e.g. into points on and off
-diffuse features, so that each is judged on its own.
-
-Diffuse scattering and correlated disorder
-------------------------------------------
-
-The diffuse scattering intensity of the supercell is updated after each
-move. The intensity calculations are summarized below.
+Diffuse scattering comes from the deviations of a crystal from its average
+structure: magnetic moments without long-range order, sites occupied by
+different species or left vacant, and atoms displaced from their average
+positions. Its intensity is the Fourier transform of the *pair
+correlations* of these deviations, averaged over the sample.
 
 .. figure:: diffuse-scattering-and-disorder.svg
    :align: center
    :width: 512px
 
-A system may be disordered by magnetic moments, site occupancies, or
-atomic displacements. In general, the scattering intensity is either
-magnetic or structural; the latter covers both occupational and displacive
-disorder.
+   Magnetic, occupational, and displacive disorder and their diffuse
+   scattering.
 
-Magnetic
+rmc-discord refines these correlations directly. No configuration of atoms
+or spins is built: the ensemble-averaged diffuse intensity is a linear
+function of the pair correlations, so they are fitted to the measured
+intensities by constrained linear least squares in a single step, each
+with an uncertainty.
+
+Pair correlations
+-----------------
+
+Site :math:`i` of the average structure, at fractional coordinates
+:math:`\boldsymbol{x}_i`, is occupied with probability
+:math:`c_i=\langle n_i\rangle` (:math:`n_i\in\{0,1\}`) by an atom of
+scattering length :math:`b_i`, displaced by :math:`\boldsymbol{u}_i`. A
+pair :math:`p=(i,j,\boldsymbol{R})` joins site :math:`i` in the origin cell
+to site :math:`j` in the cell at lattice translation :math:`\boldsymbol{R}`,
+with pair vector
+
+.. math::
+
+   \boldsymbol{d}_p=\boldsymbol{R}+\boldsymbol{x}_j-\boldsymbol{x}_i .
+
+With the occupation fluctuations :math:`\delta n_i=n_i-c_i` and the
+displacements of present atoms :math:`\boldsymbol{v}_i=n_i\boldsymbol{u}_i`,
+the structural pair correlations are
+
+.. math::
+
+   C_p=\langle\delta n_i\,\delta n_j\rangle,\qquad
+   \boldsymbol{\sigma}_p=\langle\delta n_i\,\boldsymbol{v}_j\rangle
+   -\langle\boldsymbol{v}_i\,\delta n_j\rangle,\qquad
+   V_p=\langle\boldsymbol{v}_i\,\boldsymbol{v}_j^\mathsf{T}\rangle,
+
+the occupancy covariance, the size effect, and the displacement
+correlation. For magnetic moments, with unit spins
+:math:`\hat{\boldsymbol{S}}`, the correlation is the tensor
+:math:`V^S_p=\langle\hat{\boldsymbol{S}}_i\hat{\boldsymbol{S}}_j^\mathsf{T}\rangle`,
+or, if isotropic, :math:`C^S_p=\langle\hat{\boldsymbol{S}}_i\cdot\hat{\boldsymbol{S}}_j\rangle`.
+
+Signs are read as follows:
+
+- :math:`C_p>0`: the two sites tend to be occupied, or vacant, together;
+  :math:`C_p<0`: one tends to be occupied when the other is vacant.
+- :math:`\boldsymbol{\sigma}_p`: an atom moves towards (or away from) a
+  neighbouring site depending on whether that site is occupied.
+- :math:`V_p`: positive along a direction means cooperative displacements
+  along it, negative anti-cooperative.
+- :math:`C^S_p>0`: ferromagnetic alignment; :math:`C^S_p<0`:
+  antiferromagnetic.
+
+Occupancy covariances are bounded by
+
+.. math::
+
+   \max(0,\,c_i+c_j-1)-c_ic_j\;\le\;C_{ij}\;\le\;\min(c_i,c_j)-c_ic_j .
+
+These bounds are checked, not imposed: a refined value outside them cannot
+come from any arrangement of atoms with the given occupancies, and usually
+points to a missing contribution (background, occupancies, or a channel).
+By default the correlations tab shows occupancy correlations as
+correlation coefficients,
+:math:`\alpha_p=C_p/[c_i(1-c_i)c_j(1-c_j)]^{1/2}`.
+
+The linear model
+----------------
+
+With uncorrelated harmonic thermal motion, giving Debye-Waller factors
+:math:`e^{-W_i}=\exp(-\tfrac12\boldsymbol{Q}^\mathsf{T}U_i\boldsymbol{Q})`,
+and to first order in the correlated displacements, the diffuse intensity
+at Miller indices :math:`\boldsymbol{h}` is
+
+.. math::
+
+   I(\boldsymbol{h})=s\sum_k A_k(\boldsymbol{h})\,c_k
+   +\sum_m B_m(\boldsymbol{h})\,\beta_m ,
+
+a sum over pair orbits :math:`k` (below) with coefficients :math:`c_k`, a
+scale :math:`s`, and a smooth background with coefficients
+:math:`\beta_m`. The occupancy columns are
+
+.. math::
+
+   A_k(\boldsymbol{h})=\sum_{p\in k}b_ib_j\,e^{-W_i-W_j}
+   \cos(2\pi\,\boldsymbol{h}\cdot\boldsymbol{d}_p)\,\beta(\boldsymbol{d}_p).
+
+The size effect adds terms in
+:math:`-(\boldsymbol{Q}\cdot\boldsymbol{\sigma}_p)\sin(2\pi\,\boldsymbol{h}\cdot\boldsymbol{d}_p)`,
+antisymmetric about each Bragg position. Correlated displacements add terms
+in
+:math:`(\boldsymbol{Q}^\mathsf{T}V_p\boldsymbol{Q})\cos(2\pi\,\boldsymbol{h}\cdot\boldsymbol{d}_p)`,
+growing as :math:`|\boldsymbol{Q}|^2`. For X-rays,
+:math:`b_i\to r_ef_i(|\boldsymbol{Q}|)`.
+
+For unpolarized neutrons, only the moment components perpendicular to
+:math:`\boldsymbol{Q}` scatter:
+
+.. math::
+
+   I_{\text{mag}}(\boldsymbol{h})=\sum_p a_ia_j\,e^{-W_i-W_j}
+   \operatorname{tr}\!\left[(\mathbf{1}-\hat{\boldsymbol{Q}}\hat{\boldsymbol{Q}}^\mathsf{T})V^S_p\right]
+   \cos(2\pi\,\boldsymbol{h}\cdot\boldsymbol{d}_p)\,\beta(\boldsymbol{d}_p),
+
+with magnetic amplitudes :math:`a_i=p_m\mu_if^m_i(Q)`,
+:math:`p_m=2.695` fm. For isotropic correlations the angular factor is
+:math:`\tfrac23C^S_p`.
+
+Bin averaging
+^^^^^^^^^^^^^
+
+A measured volume is a histogram. Averaging each pair term over a bin of
+widths :math:`\Delta w_a` along the grid axes multiplies it by
+
+.. math::
+
+   \beta(\boldsymbol{d})=\prod_a\operatorname{sinc}\!\left(\Delta w_a\,(P^\mathsf{T}\boldsymbol{d})_a\right),
+
+where :math:`P` maps grid coordinates to Miller indices. The model is
+therefore compared with the measured bins exactly, at their centres, with
+no interpolation to a commensurate grid.
+
+Absolute scale
+^^^^^^^^^^^^^^
+
+Some coefficients are fixed by the average structure:
+
+- self pairs, :math:`C_{ii}=c_i(1-c_i)`;
+- pairs within a split site, :math:`C_{ab}=c_a\delta_{ab}-c_ac_b`;
+- pairs within a co-occupied rigid unit, :math:`C_{ab}=c(1-c)`;
+- unit spins, :math:`C^S_{ii}=1`.
+
+These fixed terms, together with the single-site thermal diffuse
+scattering, put the refined correlations on an absolute scale without a
+separate normalization of the data. For difference data, such as low
+minus high temperature, the self terms cancel; the scale is then 1 and the
+coefficients are on the scale of the data.
+
+Relation to the 3D-ΔPDF
+^^^^^^^^^^^^^^^^^^^^^^^
+
+The Fourier transform of the model is a sum of Gaussians on the pair
+vectors:
+
+- occupancy correlations appear as positive or negative peaks at
+  :math:`\boldsymbol{d}_p`;
+- the size effect appears as a dipole;
+- correlated displacements appear as a quadrupole.
+
+The refined coefficients therefore give a model 3D-ΔPDF that can be
+compared with the experimental one. The refinement itself needs neither
+complete data nor the removal and filling of the Bragg positions.
+
+Symmetry and constraints
+------------------------
+
+Correlations with the symmetry of the average structure take one value on
+each orbit of pairs related by its space-group operators and by pair
+reversal, :math:`(i,j,\boldsymbol{R})\to(j,i,-\boldsymbol{R})`. Pairs are
+chosen by a symmetry-invariant cutoff, which can be:
+
+- a sphere :math:`|\boldsymbol{d}|\le r_{\max}`;
+- an ellipsoid with separate reaches along the cell axes;
+- a cylinder along a symmetry axis, for correlations that reach far along
+  chains or columns.
+
+The size-effect vectors and displacement tensors are expanded in
+symmetry-adapted bases on each orbit. They can also be restricted to a
+direction or a plane.
+
+Exact linear relations, independent of the local order, are imposed as
+constraints:
+
+- **Sum rules:** the members of a split site without vacancies hold one
+  atom, so their covariances with any other site sum to zero.
+- **Rigid units:** the members of a co-occupied unit (e.g. a carbonate
+  group) share one occupation variable and, with displacements, one
+  translation.
+- **Homometric ties:** orbits whose columns are identical are tied equal.
+
+Orbits on the same pair vectors that differ only in their prefactors (for
+example the species pairs of a mixed site) are determined only as weighted
+sums. Directions that leave these sums unchanged are removed, and the
+tables report the weighted means.
+
+Data symmetrized to a higher Laue group than that of the structure, and
+twinned crystals, are compared with the model averaged over the twin
+operators, weighted by the domain fractions.
+
+Stacking
 ^^^^^^^^
 
-The magnetic neutron scattering intensity is given by
+Faults in the stacking of identical rigid layers give diffuse rods along
+the stacking direction. They are described by registry correlations
+:math:`g_\Delta(\boldsymbol{E})`: the excess probability, over the
+long-range average, that two layers :math:`\Delta` apart are offset
+laterally by :math:`\boldsymbol{E}`. Each offset contributes
+:math:`|F_L|^2\cos2\pi(\boldsymbol{h}\cdot\boldsymbol{E}+L\Delta/n_\ell)`,
+where :math:`F_L` is the structure factor of one layer and
+:math:`n_\ell` is the number of layers per cell. The model is again linear,
+with one coefficient per symmetry orbit of offsets and layer separations.
+The rods are given a Gaussian in-plane profile with coherence length
+:math:`\xi`.
+
+Refinement
+----------
+
+Observations
+^^^^^^^^^^^^
+
+Bins are used as measured. The following are masked:
+
+- positions near Bragg reflections, and optionally near the strongest
+  ones only;
+- a :math:`|\boldsymbol{Q}|` range or a box in :math:`h`, :math:`k`,
+  :math:`l`;
+- powder rings and outliers;
+- rods.
+
+Symmetrized data are reduced to the fundamental domain of their Laue
+group, so that every independent bin enters once. The background is a
+piecewise-linear function of :math:`|\boldsymbol{Q}|` on knots, or a
+polynomial in :math:`|\boldsymbol{Q}|^2`, unless a measured background is
+subtracted.
+
+Least squares
+^^^^^^^^^^^^^
+
+With the constraints solved once,
+:math:`\boldsymbol{c}=\boldsymbol{c}_0+N\boldsymbol{\theta}`, where
+:math:`\boldsymbol{c}_0` holds the fixed values, the model is linear in the
+scale, the free coefficients, and the background. It is refined against
+intensities :math:`y_n` with uncertainties :math:`\sigma_n` in one weighted
+least-squares step. The normal equations
 
 .. math::
 
-   I(\boldsymbol{Q})=\frac{C}{N}\left\langle\|\boldsymbol{F}_\perp(\boldsymbol{Q})\|^2\right\rangle,
+   G=X^\mathsf{T}\Sigma^{-1}X,\qquad
+   \boldsymbol{g}=X^\mathsf{T}\Sigma^{-1}\boldsymbol{y}
 
-where :math:`\boldsymbol{F}_\perp(\boldsymbol{Q})` is the component of
-the vector structure factor perpendicular to :math:`\boldsymbol{Q}` and
-:math:`C=0.07265` barn is a constant. The magnetic structure factor of a
-system of magnetic moments :math:`\boldsymbol{M}_j` is
+are accumulated over tiles of observations, so memory grows with the
+number of parameters, not the number of bins; millions of bins are
+routine. Nearly singular directions are discarded, and an optional ridge
+and a smoothness penalty damp nearly collinear orbits. Uncertainties on
+the coefficients follow from the covariance of the solution.
 
-.. math::
+Model selection on held-out data
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-   \boldsymbol{F}(\boldsymbol{Q})=\sum_{j}f_j(\boldsymbol{Q})\boldsymbol{M}_je^{i\boldsymbol{Q}\cdot\boldsymbol{r}_j},
+A random fraction of the observations is held out and never fitted. Its
+normal equations are accumulated in the same pass, and the reduced
+:math:`\chi^2` of a solution on them,
+:math:`\chi^2_{\text{held}}`, is the criterion for choosing the pair range,
+the channels, and the constraints.
 
-where :math:`f_j(\boldsymbol{Q})` is the magnetic form factor. Positive
-spin-pair correlations indicate ferromagnetic alignment and negative ones
-antiferromagnetic alignment.
-
-.. figure:: pair-correlations-magnetic.svg
-   :align: center
-   :width: 512px
-
-   Spin-pair correlations.
-
-Structural
-^^^^^^^^^^
-
-The diffuse scattering intensity of structural disorder is the total
-scattering intensity minus the Bragg intensity
-
-.. math::
-
-   I(\boldsymbol{Q})=\frac{1}{N}\left\langle\|F(\boldsymbol{Q})-\langle F(\boldsymbol{Q})\rangle\|^2\right\rangle,
-
-where :math:`F(\boldsymbol{Q})` is the structure factor, built from the
-scattering lengths :math:`b_j`. Structural disorder is due to occupational
-and/or displacive disorder.
-
-Occupational
-""""""""""""
-
-For partially occupied sites, the occupancy parameter
-
-.. math::
-
-   \delta_j=\begin{cases}
-   1 & \text{occupied} \\
-   0 & \text{unoccupied}
-   \end{cases}
-
-gives the local site occupancy, and the structure factor is
-
-.. math::
-
-   F(\boldsymbol{Q})=\sum_{j}b_j\delta_je^{i\boldsymbol{Q}\cdot\boldsymbol{r}_j}.
-
-If each site has average composition :math:`c_j`, the relative occupancy
-parameter
-
-.. math::
-
-   a_j=\frac{\delta_j}{c_j}-1
-
-keeps the overall composition fixed, and the structure factor is
-
-.. math::
-
-   F(\boldsymbol{Q})=\sum_{j}b_jc_j(1+a_j)e^{i\boldsymbol{Q}\cdot\boldsymbol{r}_j}.
-
-The two forms are related by :math:`\delta_j=c_j(1+a_j)`. Occupancy-pair
-correlations use
-
-.. math::
-
-   \sigma_j=\begin{cases}
-   +1 & \text{occupied} \\
-   -1 & \text{unoccupied}
-   \end{cases}.
-
-Positive correlations indicate that two sites are both occupied or both
-unoccupied; negative ones that one is occupied and the other is not.
-
-.. figure:: pair-correlations-occupational.svg
-   :align: center
-   :width: 512px
-
-   Occupancy-pair correlations.
-
-Displacive
-""""""""""
-
-For atomic displacements :math:`\boldsymbol{u}_j`, the structure factor is
-
-.. math::
-
-   F(\boldsymbol{Q})=\sum_{j}b_je^{i\boldsymbol{Q}\cdot(\boldsymbol{r}_j+\boldsymbol{u}_j)}.
-
-The phase factor of the displacement is approximated by a Taylor
-expansion. Displacement-pair correlations are the dot products of the
-normalized displacement vectors: positive values mean cooperative
-displacements of the two sites, negative values anti-cooperative ones.
-
-.. figure:: pair-correlations-displacive.svg
-   :align: center
-   :width: 512px
-
-   Displacement-pair correlations.
-
-Combined occupational-displacive
-""""""""""""""""""""""""""""""""
-
-With both site occupancies and atomic displacements, the structure factor
-is
-
-.. math::
-
-   F(\boldsymbol{Q})=\sum_{j}b_j\delta_je^{i\boldsymbol{Q}\cdot(\boldsymbol{r}_j+\boldsymbol{u}_j)}
-
-when the composition is free and
-
-.. math::
-
-   F(\boldsymbol{Q})=\sum_{j}b_jc_j(1+a_j)e^{i\boldsymbol{Q}\cdot(\boldsymbol{r}_j+\boldsymbol{u}_j)}
-
-when it is fixed. Vacancy-displacement correlations relate the
-displacement of an occupied site to a neighboring vacancy. They act as a
-size-effect parameter: positive values mean displacements toward the
-vacancy, negative values displacements away from it.
-
-.. figure:: pair-correlations-structural.svg
-   :align: center
-   :width: 512px
-
-   Vacancy-displacement-pair correlations.
+Every smaller model is a subset of the columns of the largest one, so its
+equations are sub-blocks of the same matrices. A *participation scan*,
+which switches groups of sites (units) on and off in every combination,
+therefore costs no further pass over the data. It ranks which sites
+take part in the correlations.
 
 Conventions
 -----------

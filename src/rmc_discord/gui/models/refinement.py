@@ -148,7 +148,7 @@ class RefinementModel(BaseModel):
     def percentile_background(self, settings):
         """
         Fixed background of the session's volume: ``settings.percentile``
-        of each |Q| shell, bins merged 2 x 2 x 2 first (as summed counts
+        of each ``|Q|`` shell, bins merged 2 x 2 x 2 first (as summed counts
         over summed exposure when known, else the mean of the volume, which
         is background-subtracted when a background was measured). Returns
         ``(background(h), (q, value, error))``.
@@ -222,7 +222,7 @@ class RefinementModel(BaseModel):
                     names=DataModel.axis_names_of(W), n=int(keep.sum()))
 
     def selected(self, hkl):
-        """Mask of positions inside the observation selection (|Q| range, |h| limit, Bragg exclusion)."""
+        """Mask of positions inside the observation selection (``|Q|`` range, ``|h|`` limit, Bragg exclusion)."""
         info = self.session.sample.info if self.session.sample is not None else {}
         structure = self.session.structure
         Q = np.linalg.norm(structure.Q(hkl), axis=1)

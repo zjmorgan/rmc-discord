@@ -613,7 +613,7 @@ class DataView(BaseView):
         self.sample_info.setText(text)
 
     def get_sampling(self):
-        """|Q| range, Bragg radius, rings, error floor, merge mode, held-out fraction, planes.
+        """``|Q|`` range, Bragg radius, rings, error floor, merge mode, held-out fraction, planes.
 
         The symmetry operators and twin domains are added by the presenter.
         """
@@ -641,7 +641,7 @@ class DataView(BaseView):
         return self.rod_axis_combo.currentIndex(), conditions, tuple(float(l.text()) for l in self.rod_width_lines)
 
     def get_h_max(self):
-        """``None`` or the largest |h|, |k|, |l| kept (r.l.u.)."""
+        """``None`` or the largest ``|h|``, ``|k|``, ``|l|`` kept (r.l.u.)."""
         text = self.h_max_line.text().strip()
         return float(text) if text and float(text) > 0 else None
 

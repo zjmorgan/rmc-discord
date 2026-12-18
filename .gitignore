@@ -137,6 +137,7 @@ dmypy.json
 
 # CIF
 *.cif
+!tests/pairs/fixtures/*.cif
 
 # NeXus
 *.nxs

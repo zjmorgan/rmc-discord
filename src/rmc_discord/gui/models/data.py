@@ -134,10 +134,10 @@ class DataModel(BaseModel):
         A warning when the structure's cell differs from the data's lattice
         (relative ``tol`` in lengths, 0.5 degrees in angles), else ``""``.
 
-        |Q| of the Bragg radius, the |Q| range and the powder rings comes
+        ``|Q|`` of the Bragg radius, the ``|Q|`` range and the powder rings comes
         from the structure's cell, while the data are indexed on their own
         lattice: a different cell misplaces the ring masks (a sphere in
-        |Q| becomes the wrong band in hkl) and the model's form factors.
+        ``|Q|`` becomes the wrong band in hkl) and the model's form factors.
         """
         structure = self.session.structure
         if self.display is None or structure is None or getattr(self.display, "lattice", None) is None:
@@ -526,7 +526,7 @@ class DataModel(BaseModel):
 
     @staticmethod
     def write_cut(cut, filename):
-        """CSV of a data cut: t, |Q| offset along the line, mean, error, scatter, bins."""
+        """CSV of a data cut: t, ``|Q|`` offset along the line, mean, error, scatter, bins."""
         import csv
 
         with open(filename, "w", newline="") as f:

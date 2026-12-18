@@ -52,7 +52,7 @@ ParaView looks.
 .. note::
 
    Under Windows Subsystem for Linux, Mesa renders OpenGL in software by
-   default, which makes large supercells slow to rotate. rmc-discord then
+   default, which makes large 3D views slow to rotate. rmc-discord then
    uses Mesa's ``d3d12`` driver, which renders on the Windows GPU
    (preferring an NVIDIA adapter). Set ``GALLIUM_DRIVER=llvmpipe`` to force
    software rendering.
@@ -61,11 +61,13 @@ Scripts
 -------
 
 Everything the interface does is available from Python. The scripts in
-``examples/`` refine the two tutorial datasets without the interface, e.g.
+``examples/`` run refinements without the interface, e.g.
 
 .. code-block:: bash
 
    DIFFUSE_DATA_ROOT=/path/to/data python examples/bixbyite.py
+   DIFFUSE_DATA_ROOT=/path/to/data python examples/co3.py
+   DIFFUSE_DATA_ROOT=/path/to/data python examples/tb5ru6sn18.py
 
 Running the tests
 -----------------
@@ -92,8 +94,9 @@ tutorial (data under ``$DIFFUSE_DATA_ROOT``):
 
 .. code-block:: bash
 
-   python tests/applications/bixbyite.py
-   python tests/applications/carbonate.py
+   for case in tb5ru6sn18 carbonate cucrp2s6 rucl3 bixbyite crcl3 tb2ir3ga9; do
+       python tests/applications/$case.py
+   done
 
 The windows are drawn on Qt's offscreen platform, so no display is needed;
 the PNGs are written to ``docs/source/``.

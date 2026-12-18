@@ -283,7 +283,7 @@ class CorrelationsView(BaseView):
             w.setVisible(on)
 
     def get_color_scale(self):
-        """``None`` for linear colors, else the arcsinh linear width as a fraction of the largest |C|."""
+        """``None`` for linear colors, else the arcsinh linear width as a fraction of the largest ``|C|``."""
         if self.color_scale_combo.currentText() != "Arcsinh" or not self.asinh_width_line.hasAcceptableInput():
             return None
         return float(self.asinh_width_line.text())

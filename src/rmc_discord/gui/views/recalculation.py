@@ -100,7 +100,7 @@ class RecalculationView(BaseView):
                 float(self.q_min_line.text()), float(self.q_max_line.text()), float(self.bragg_line.text()))
 
     def set_q_range(self, q_min, q_max):
-        """Default to the |Q| range the model was refined on."""
+        """Default to the ``|Q|`` range the model was refined on."""
         self.q_min_line.setText(f"{q_min:g}")
         self.q_max_line.setText(f"{min(q_max, 100.0):g}")
 

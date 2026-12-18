@@ -249,6 +249,7 @@ def test_magnetic_site_table(window):
     view.restrict_combo.setCurrentIndex(2)
     view.direction_line.setText("0 0 1")
     assert view.get_model_parameters()[4] == (None, (0.0, 0.0, 1.0))
+    view.plotter.close()  # an unclosed VTK interactor segfaults at interpreter exit
     view.close()
 
 
