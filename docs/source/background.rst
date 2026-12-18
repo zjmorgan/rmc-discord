@@ -55,16 +55,54 @@ correlation. For magnetic moments, with unit spins
 :math:`V^S_p=\langle\hat{\boldsymbol{S}}_i\hat{\boldsymbol{S}}_j^\mathsf{T}\rangle`,
 or, if isotropic, :math:`C^S_p=\langle\hat{\boldsymbol{S}}_i\cdot\hat{\boldsymbol{S}}_j\rangle`.
 
-Signs are read as follows:
+Signs are read as follows. Each sketch shows one pair of a configuration,
+from site :math:`i` at :math:`\boldsymbol{x}_i` to site :math:`j` (ringed)
+at :math:`\boldsymbol{R}+\boldsymbol{x}_j`; the correlation is the average
+of such contributions over all pairs of the orbit.
 
 - :math:`C_p>0`: the two sites tend to be occupied, or vacant, together;
   :math:`C_p<0`: one tends to be occupied when the other is vacant.
-- :math:`\boldsymbol{\sigma}_p`: an atom moves towards (or away from) a
-  neighbouring site depending on whether that site is occupied.
-- :math:`V_p`: positive along a direction means cooperative displacements
-  along it, negative anti-cooperative.
+
+.. figure:: pair-correlations-occupational.svg
+   :align: center
+   :width: 512px
+
+   Occupancy correlations: one site vacant (dotted), left, or both
+   occupied, right.
+
 - :math:`C^S_p>0`: ferromagnetic alignment; :math:`C^S_p<0`:
   antiferromagnetic.
+
+.. figure:: pair-correlations-magnetic.svg
+   :align: center
+   :width: 512px
+
+   Spin correlations: antiparallel, left, and parallel, right.
+
+- :math:`V_p`: positive along a direction means cooperative displacements
+  along it, negative anti-cooperative; its trace is
+  :math:`\langle\boldsymbol{v}_i\cdot\boldsymbol{v}_j\rangle`.
+
+.. figure:: pair-correlations-displacive.svg
+   :align: center
+   :width: 512px
+
+   Displacement correlations: atoms displaced (solid) from their average
+   positions (dotted) in opposite directions, left, or the same direction,
+   right.
+
+- :math:`\boldsymbol{\sigma}_p`: with
+  :math:`\hat{\boldsymbol{d}}_p\cdot\boldsymbol{\sigma}_p>0`, atoms move
+  towards a vacant neighbour and away from an occupied one; with
+  :math:`\hat{\boldsymbol{d}}_p\cdot\boldsymbol{\sigma}_p<0`, the
+  reverse.
+
+.. figure:: pair-correlations-structural.svg
+   :align: center
+   :width: 512px
+
+   Size effect: site :math:`i` vacant (:math:`\delta n_i<0`), and the atom
+   on site :math:`j` displaced away from it, left, or towards it, right.
 
 Occupancy covariances are bounded by
 
